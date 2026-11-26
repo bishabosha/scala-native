@@ -6,6 +6,8 @@ private[runtime] trait NativeVarHandle {
   import NativeVarHandle.{AccessOperation, BitwiseOperation, MemoryOrder}
   
   def isExactVariableType(variableType: Class[_]): Boolean
+  /** Whether a reference operand of this static type can be stored without conversion. */
+  def acceptsReference(operandType: Class[_]): Boolean = isExactVariableType(operandType)
   def validateInvocation(operation: AccessOperation, coordinate: Class[_], expected: Class[_], value: Class[_], result: Class[_]): Unit
   def invokeAdapted(operation: AccessOperation, receiver: AnyRef, expected: AnyRef, value: AnyRef, expectedType: Class[_], valueType: Class[_], resultType: Class[_], mode: MemoryOrder, bitwiseOperation: BitwiseOperation): AnyRef
   

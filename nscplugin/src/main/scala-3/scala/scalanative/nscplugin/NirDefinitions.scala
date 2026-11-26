@@ -217,15 +217,19 @@ final class NirDefinitions()(using ctx: Context) {
   @tu lazy val VarHandleBitwiseOperationAnd = VarHandleBitwiseOperationModule.requiredMethod("And")
   @tu lazy val VarHandleBitwiseOperationXor = VarHandleBitwiseOperationModule.requiredMethod("Xor")
   @tu lazy val RuntimeVarHandleModule = requiredModule("scala.scalanative.runtime.VarHandle")
-  @tu lazy val RuntimeVarHandle_createBooleanHandle = RuntimeVarHandleModule.requiredMethod("createBooleanHandle")
-  @tu lazy val RuntimeVarHandle_createByteHandle = RuntimeVarHandleModule.requiredMethod("createByteHandle")
-  @tu lazy val RuntimeVarHandle_createShortHandle = RuntimeVarHandleModule.requiredMethod("createShortHandle")
-  @tu lazy val RuntimeVarHandle_createCharHandle = RuntimeVarHandleModule.requiredMethod("createCharHandle")
-  @tu lazy val RuntimeVarHandle_createIntHandle = RuntimeVarHandleModule.requiredMethod("createIntHandle")
-  @tu lazy val RuntimeVarHandle_createLongHandle = RuntimeVarHandleModule.requiredMethod("createLongHandle")
-  @tu lazy val RuntimeVarHandle_createFloatHandle = RuntimeVarHandleModule.requiredMethod("createFloatHandle")
-  @tu lazy val RuntimeVarHandle_createDoubleHandle = RuntimeVarHandleModule.requiredMethod("createDoubleHandle")
-  @tu lazy val RuntimeVarHandle_createReferenceHandle = RuntimeVarHandleModule.requiredMethod("createReferenceHandle")
+  // One abstract class for each kind of variable; the lowering of a lookup defines a final subclass of one of them.
+  @tu lazy val RuntimeVarHandleHandleClass = getClassIfDefined("scala.scalanative.runtime.VarHandle.Handle")
+  @tu lazy val RuntimeVarHandleBooleanHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.BooleanHandle")
+  @tu lazy val RuntimeVarHandleByteHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.ByteHandle")
+  @tu lazy val RuntimeVarHandleShortHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.ShortHandle")
+  @tu lazy val RuntimeVarHandleCharHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.CharHandle")
+  @tu lazy val RuntimeVarHandleIntHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.IntHandle")
+  @tu lazy val RuntimeVarHandleLongHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.LongHandle")
+  @tu lazy val RuntimeVarHandleFloatHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.FloatHandle")
+  @tu lazy val RuntimeVarHandleDoubleHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.DoubleHandle")
+  @tu lazy val RuntimeVarHandleReferenceHandleClass = requiredClass(
+    "scala.scalanative.runtime.VarHandle.ReferenceHandle"
+  )
   @tu lazy val NativeVarHandleAccessOperationModule =
     requiredModule("scala.scalanative.runtime.NativeVarHandle.AccessOperation")
   @tu lazy val NativeVarHandleClass = requiredClass("scala.scalanative.runtime.NativeVarHandle")

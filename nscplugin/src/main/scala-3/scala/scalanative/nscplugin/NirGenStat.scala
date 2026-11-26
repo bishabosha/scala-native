@@ -61,11 +61,71 @@ trait NirGenStat(using Context) {
       else if (sym.isTraitOrInterface) nir.Defn.Trait(attrs, name, traits)
       else nir.Defn.Class(attrs, name, parent, traits)
     }
+    collectExactFieldTypes(td)
     genClassFields(td)
     genMethods(td)
     genReflectiveInstantiation(td)
     genMirrorClass(td)
   }
+
+  /** NIR types of the fields that are defined more precisely than in Scala.
+   *
+   *  A VarHandle lookup is lowered to a new instance of a final class that
+   *  describes the variable (see `VarHandleInterop`). When that instance is the
+   *  only value of an immutable field, the field gets the exact, non-nullable
+   *  class as its type: the optimizer then knows which handle an access goes
+   *  through, as the JVM does for a `static final` one, and can inline it. The
+   *  type holds from the field's initialization on; a read that comes before it
+   *  yields null all the same.
+   */
+  protected val exactFieldTypes = mutable.Map.empty[Symbol, nir.Type]
+
+  /** The value without the casts that widen it to the type of its field. */
+  protected def stripCasts(tree: Tree): Tree = tree match {
+    case Block(stats, expr) => cpy.Block(tree)(stats, stripCasts(expr))
+    case Typed(expr, _)     => stripCasts(expr)
+    case TypeApply(Select(expr, name), _) if name == nme.asInstanceOf_ =>
+      stripCasts(expr)
+    case _ => tree
+  }
+
+  private def collectExactFieldTypes(td: TypeDef): Unit =
+    if (defnNir.RuntimeVarHandleHandleClass.exists) {
+      def handleClass(tree: Tree): Option[Symbol] = stripCasts(tree) match {
+        case Block(_, expr)                                => handleClass(expr)
+        case Apply(Select(New(tpt), nme.CONSTRUCTOR), Nil) =>
+          val cls = tpt.symbol
+          Option.when(
+            cls.isClass && cls.is(Final) &&
+            cls.derivesFrom(defnNir.RuntimeVarHandleHandleClass)
+          )(cls)
+        case _ => None
+      }
+      val stores = mutable.Map.empty[Symbol, List[Tree]]
+      val collectStores = new TreeTraverser {
+        def traverse(tree: Tree)(using Context): Unit = tree match {
+          case Assign(lhs, rhs)
+              if lhs.symbol.exists && lhs.symbol.owner.isClass =>
+            stores(lhs.symbol) = rhs :: stores.getOrElse(lhs.symbol, Nil)
+            traverse(rhs)
+          case _: TypeDef => () // nested classes are visited on their own
+          case _          => traverseChildren(tree)
+        }
+      }
+      val tpl = td.rhs.asInstanceOf[Template]
+      (tpl.constr :: tpl.body).foreach {
+        case dd: DefDef => collectStores.traverse(dd.rhs)
+        case _          => ()
+      }
+      stores.foreach {
+        case (field, List(value)) if !field.is(Mutable) =>
+          handleClass(value).foreach { cls =>
+            exactFieldTypes(field) =
+              nir.Type.Ref(genTypeName(cls), exact = true, nullable = false)
+          }
+        case _ => ()
+      }
+    }
 
   private def genClassAttrs(td: TypeDef): nir.Attrs = {
     val sym = td.symbol.asClass
@@ -222,7 +282,7 @@ trait NirGenStat(using Context) {
           f.owner.hasAnnotation(defnNir.SafePublishClass)
         })
         .withAlign(getAlignmentAttr(f).orElse(classAlignment))
-      val ty = genType(f.info.resultType)
+      val ty = exactFieldTypes.getOrElse(f, genType(f.info.resultType))
       val fieldName @ nir.Global.Member(owner, sig) = genFieldName(
         f
       ): @unchecked

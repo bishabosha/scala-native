@@ -30,7 +30,7 @@ private[interflow] trait Opt { self: Interflow =>
           rawInsts: Seq[nir.Inst],
           debugInfo: DebugInfo
       ) = {
-        val insts = nir.ControlFlow.removeDeadBlocks(rawInsts)
+        val insts = nir.ControlFlow.mergeLinearBlocks(rawInsts)
         val newDebugInfo = if (preserveDebugInfo) {
           // TODO: filter-out unreachable scopes
           val scopes = debugInfo.lexicalScopes.sorted

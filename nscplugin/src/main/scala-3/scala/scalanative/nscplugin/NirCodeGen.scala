@@ -86,6 +86,7 @@ class NirCodeGen(val settings: GenNIR.Settings)(using ctx: Context)
       genCompilationUnit(ctx.compilationUnit)
     } finally {
       generatedDefns.clear()
+      exactFieldTypes.clear()
       generatedMirrorClasses.clear()
       reflectiveInstantiationBuffers.clear()
       cachedMethodSig.clear()

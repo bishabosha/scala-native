@@ -460,6 +460,21 @@ private[interflow] trait Combine { self: Interflow =>
           if !ty.isNullable =>
         nir.Val.True
 
+      // A class constant is not null, and is the same
+      // as another one only if it is of the same class.
+      case (Ieq, ClassConstant(_), nir.Val.Null) =>
+        nir.Val.False
+      case (Ieq, nir.Val.Null, ClassConstant(_)) =>
+        nir.Val.False
+      case (Ine, ClassConstant(_), nir.Val.Null) =>
+        nir.Val.True
+      case (Ine, nir.Val.Null, ClassConstant(_)) =>
+        nir.Val.True
+      case (Ieq, ClassConstant(l), ClassConstant(r)) =>
+        nir.Val.Bool(l == r)
+      case (Ine, ClassConstant(l), ClassConstant(r)) =>
+        nir.Val.Bool(l != r)
+
       // Ptr boxes are null if underlying pointer is null.
       case (Ieq, DelayedRef(nir.Op.Box(ty, x)), nir.Val.Null)
           if nir.Type.isPtrBox(ty) =>
@@ -640,8 +655,28 @@ private[interflow] trait Combine { self: Interflow =>
       case (Bitcast, ty, x) if x.ty == ty =>
         x
 
+      // bitcast[ty] x ==> x if typeof(x) <: ty
+      // An inlined callee adapts its arguments to the types of its
+      // parameters: the cast would hide what is known of the argument here.
+      case (Bitcast, ty: nir.Type.RefKind, x) if {
+            val xty = x match {
+              case InstanceRef(ty) => ty
+              case _               => x.ty
+            }
+            xty.isInstanceOf[nir.Type.RefKind] && Sub.is(xty, ty)
+          } =>
+        x
+
       case _ =>
         delay(nir.Op.Conv(conv, ty, value))
+    }
+  }
+
+  private object ClassConstant {
+    def unapply(value: nir.Val): Option[nir.Global] = value match {
+      case nir.Val.ClassOf(name)                          => Some(name)
+      case nir.Val.Global(name, ty) if ty == nir.Rt.Class => Some(name)
+      case _                                              => None
     }
   }
 

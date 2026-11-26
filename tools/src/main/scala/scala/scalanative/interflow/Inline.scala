@@ -28,6 +28,13 @@ private[interflow] trait Inline { self: Interflow =>
         def isSmall = defn.insts.size <= smallFunctionSize
         def isExtern = defn.attrs.isExtern
         def hasVirtualArgs = args.exists(_.isInstanceOf[nir.Val.Virtual])
+        // An argument read from a field that holds one instance of a known
+        // class (see Eval, Op.Fieldload), such as a VarHandle kept in a val:
+        // the callee's calls on it can only be resolved once it is inlined.
+        def hasInstanceArgs = args.exists {
+          case DelayedRef(_: nir.Op.Fieldload) => true
+          case _                               => false
+        }
         def noOpt = defn.attrs.opt == nir.Attr.NoOpt
         def noInline = defn.attrs.inlineHint == nir.Attr.NoInline
         def alwaysInline = defn.attrs.inlineHint == nir.Attr.AlwaysInline
@@ -43,7 +50,7 @@ private[interflow] trait Inline { self: Interflow =>
           case build.Mode.Debug =>
             alwaysInline || isCtor
           case build.Mode.ReleaseFast =>
-            alwaysInline || hintInline || isSmall || isCtor
+            alwaysInline || hintInline || isSmall || isCtor || hasInstanceArgs
           case build.Mode.ReleaseSize =>
             alwaysInline || isSmall || isCtor
           case build.Mode.ReleaseFull =>

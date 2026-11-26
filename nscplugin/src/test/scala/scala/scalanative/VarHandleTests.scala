@@ -6,6 +6,52 @@ import org.junit.Test
 import scala.scalanative.api.CompilationFailedException
 import scala.scalanative.linker.compileAndLoad
 
+/** The classes that the Scala 3 plugin defines for the lookups it resolves. */
+private object HandleClasses {
+  private val prefix = "scala.scalanative.runtime.VarHandle$"
+
+  def ofKind(kind: String): nir.Global.Top =
+    nir.Global.Top(prefix + kind + "Handle")
+
+  def isHandle(name: nir.Global.Top): Boolean =
+    name.id.startsWith(prefix) && name.id.endsWith("Handle")
+
+  /** The class of the handle that `method` allocates. */
+  def allocatedIn(
+      defns: Seq[nir.Defn],
+      method: nir.Defn.Define
+  ): nir.Defn.Class = {
+    val allocated = method.insts.collect {
+      case nir.Inst.Let(_, nir.Op.Classalloc(name, _), _) => name
+    }
+    defns.collectFirst {
+      case d: nir.Defn.Class
+          if allocated.contains(d.name) && d.parent.exists(isHandle) =>
+        d
+    }.get
+  }
+
+  /** The value returned by a method of a handle's class, if it defines it. */
+  def resultOption(
+      defns: Seq[nir.Defn],
+      handle: nir.Defn.Class,
+      method: String
+  ): Option[nir.Val] = defns.collectFirst {
+    case d: nir.Defn.Define
+        if d.name.top == handle.name && (d.name.sig.unmangled match {
+          case nir.Sig.Method(`method`, _, _) => true
+          case _                              => false
+        }) =>
+      d.insts.collectFirst { case nir.Inst.Ret(value) => value }.get
+  }
+
+  def result(
+      defns: Seq[nir.Defn],
+      handle: nir.Defn.Class,
+      method: String
+  ): nir.Val = resultOption(defns, handle, method).get
+}
+
 /** Java 8 API compatibility for the compiler used to publish artifacts. */
 class VarHandleJava8CompatibilityTests {
   @Test def compilesOrdinaryCallsAgainstJava8Api(): Unit = {
@@ -283,26 +329,54 @@ class VarHandleTests {
                 if name.startsWith("create") =>
               (name, parameters, args)
           }
-        assertEquals(owner + " must call exactly one factory", 1, calls.size)
-        val (name, parameters, args) = calls.head
-        assertEquals(owner, "create" + kind + "Handle", name)
-        assertEquals(owner, if (kind == "Reference") 4 else 3, parameters.size)
-        assertFalse(
-          owner + " must not pass a field-kind tag",
-          args.exists(_.isInstanceOf[nir.Val.Int])
-        )
-        if (kind == "Reference")
+        if (static) {
+          // Scala 3 defines a class at the lookup instead of calling a factory
+          assertEquals(owner + " must not call a factory", 0, calls.size)
+          val handle = HandleClasses.allocatedIn(defns, method)
           assertEquals(
             owner,
-            nir.Val.ClassOf(nir.Global.Top("java.lang.String")),
-            args.last
+            Some(HandleClasses.ofKind(kind)),
+            handle.parent
           )
-        else
           assertEquals(
-            owner + " must pass only the coordinate class token",
-            if (owner.startsWith("StaticFactory")) 0 else 1,
-            args.count(_.isInstanceOf[nir.Val.ClassOf])
+            owner + " must describe its coordinate",
+            if (owner.startsWith("StaticFactory")) nir.Val.Null
+            else nir.Val.ClassOf(nir.Global.Top(owner)),
+            HandleClasses.result(defns, handle, "coordinateType")
           )
+          assertEquals(
+            owner + " must describe its variable only if it is a reference",
+            if (kind == "Reference")
+              Some(nir.Val.ClassOf(nir.Global.Top("java.lang.String")))
+            else None,
+            HandleClasses.resultOption(defns, handle, "variableType")
+          )
+        } else {
+          assertEquals(owner + " must call exactly one factory", 1, calls.size)
+          val (name, parameters, args) = calls.head
+          assertEquals(owner, "create" + kind + "Handle", name)
+          assertEquals(
+            owner,
+            if (kind == "Reference") 4 else 3,
+            parameters.size
+          )
+          assertFalse(
+            owner + " must not pass a field-kind tag",
+            args.exists(_.isInstanceOf[nir.Val.Int])
+          )
+          if (kind == "Reference")
+            assertEquals(
+              owner,
+              nir.Val.ClassOf(nir.Global.Top("java.lang.String")),
+              args.last
+            )
+          else
+            assertEquals(
+              owner + " must pass only the coordinate class token",
+              if (owner.startsWith("StaticFactory")) 0 else 1,
+              args.count(_.isInstanceOf[nir.Val.ClassOf])
+            )
+        }
       }
     }
   }
@@ -538,22 +612,33 @@ class VarHandleTests {
                   }) =>
               d
           }.get
-          assertTrue(
-            tpe + " fields must use the reference factory",
-            method.insts.exists {
-              case nir.Inst.Let(
-                    _,
-                    nir.Op
-                      .Call(_, nir.Val.Global(global: nir.Global.Member, _), _),
-                    _
-                  ) =>
-                global.sig.unmangled match {
-                  case nir.Sig.Method("createReferenceHandle", _, _) => true
-                  case _                                             => false
-                }
-              case _ => false
-            }
-          )
+          if (scala.util.Properties.versionNumberString.startsWith("3."))
+            assertEquals(
+              tpe + " fields must use a reference handle",
+              Some(HandleClasses.ofKind("Reference")),
+              HandleClasses.allocatedIn(definitions, method).parent
+            )
+          else
+            assertTrue(
+              tpe + " fields must use the reference factory",
+              method.insts.exists {
+                case nir.Inst.Let(
+                      _,
+                      nir.Op
+                        .Call(
+                          _,
+                          nir.Val.Global(global: nir.Global.Member, _),
+                          _
+                        ),
+                      _
+                    ) =>
+                  global.sig.unmangled match {
+                    case nir.Sig.Method("createReferenceHandle", _, _) => true
+                    case _                                             => false
+                  }
+                case _ => false
+              }
+            )
       }
     }
   }
@@ -1064,11 +1149,12 @@ class VarHandleTests {
           |}
           |""".stripMargin
     ) { defns =>
+      // Scala 3 defines the address in the class of the handle itself
       val bindings = defns.collect {
         case d: nir.Defn.Class
             if d.traits.exists(
               _.id == "scala.scalanative.runtime.NativeVarHandle$FieldBinding"
-            ) =>
+            ) || d.parent.exists(HandleClasses.isHandle) =>
           d.name
       }.toSet
       assertEquals(
@@ -1078,7 +1164,10 @@ class VarHandleTests {
       )
       val methods = defns.collect {
         case d: nir.Defn.Define
-            if bindings.contains(d.name.top) && !d.name.sig.isCtor =>
+            if bindings.contains(d.name.top) && (d.name.sig.unmangled match {
+              case nir.Sig.Method("pointer" | "fieldAddress", _, _) => true
+              case _                                                => false
+            }) =>
           d
       }
       assertEquals(3, methods.size)
@@ -1093,6 +1182,76 @@ class VarHandleTests {
         )
       }
     }
+
+  @Test def handlesKeptInValsGiveTheirClassToTheField(): Unit = {
+    org.junit.Assume.assumeTrue(
+      "only the Scala 3 plugin defines a class for each lookup",
+      scala.util.Properties.versionNumberString.startsWith("3.")
+    )
+    compileAndLoad(
+      "ExactFields.scala" ->
+        """import java.lang.invoke.{MethodHandles, VarHandle}
+          |class ExactFields {
+          |  private var count = 0
+          |  val kept: VarHandle = MethodHandles.lookup().findVarHandle(classOf[ExactFields], "count", classOf[Int])
+          |  var replaced: VarHandle = MethodHandles.lookup().findVarHandle(classOf[ExactFields], "count", classOf[Int])
+          |  val derived: VarHandle = kept.withInvokeExactBehavior()
+          |}
+          |object ExactFields {
+          |  val inModule: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
+          |}
+          |""".stripMargin
+    ) { defns =>
+      def fieldType(owner: String, field: String): nir.Type =
+        defns.collectFirst {
+          case nir.Defn.Var(_, name, ty, _)
+              if name.top.id == owner && (name.sig.unmangled match {
+                case nir.Sig.Field(`field`, _) => true
+                case _                         => false
+              }) =>
+            ty
+        }.get
+      def assertExact(owner: String, field: String): Unit =
+        fieldType(owner, field) match {
+          case nir.Type.Ref(name, true, false) =>
+            val cls = defns.collectFirst {
+              case d: nir.Defn.Class if d.name == name => d
+            }.get
+            assertEquals(Some(HandleClasses.ofKind("Int")), cls.parent)
+            assertTrue(s"$field must be of a final class", cls.attrs.isFinal)
+          case ty =>
+            fail(
+              s"$owner.$field must have the class of its handle, not ${ty.show}"
+            )
+        }
+      val declared = nir.Type.Ref(nir.Global.Top("java.lang.invoke.VarHandle"))
+      assertExact("ExactFields", "kept")
+      assertExact("ExactFields$", "inModule")
+      // A var can be assigned another handle, and a handle derived from
+      // another one is not an instance of the class of the lookup.
+      assertEquals(declared, fieldType("ExactFields", "replaced"))
+      assertEquals(declared, fieldType("ExactFields", "derived"))
+
+      // The value stored is the new instance, of the type of the field.
+      val stores = defns
+        .collect {
+          case d: nir.Defn.Define if d.name.sig.isCtor => d.insts
+        }
+        .flatten
+        .collect {
+          case nir.Inst.Let(_, nir.Op.Fieldstore(ty, _, name, value), _)
+              if (name.sig.unmangled match {
+                case nir.Sig.Field("kept" | "inModule", _) => true
+                case _                                     => false
+              }) =>
+            (ty, value.ty)
+        }
+      assertEquals(2, stores.size)
+      stores.foreach {
+        case (fieldTy, valueTy) => assertEquals(fieldTy, valueTy)
+      }
+    }
+  }
 
   @Test def primitiveAccessorsRemainUnboxed(): Unit =
     compileAndLoad(

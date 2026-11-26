@@ -158,8 +158,10 @@ trait NirGenExpr(using Context) {
 
       lhsp match {
         case DesugaredSelect(qualp, _) =>
-          def rhs = genExpr(rhsp)
           val sym = lhsp.symbol
+          val exactTy = exactFieldTypes.get(sym)
+          // The field has the type of the instance that is allocated here.
+          def rhs = genExpr(if (exactTy.isEmpty) rhsp else stripCasts(rhsp))
           val name = genFieldName(sym)
           if (sym.isExtern) {
             // Ignore intrinsic call to extern in class constructor
@@ -178,7 +180,7 @@ trait NirGenExpr(using Context) {
             val qual =
               if (sym.isStaticMember) genModule(qualp.symbol)
               else genExpr(qualp)
-            val ty = genType(lhsp.tpe)
+            val ty = exactTy.getOrElse(genType(lhsp.tpe))
             buf.fieldstore(ty, qual, name, rhs, unwind)
           }
 

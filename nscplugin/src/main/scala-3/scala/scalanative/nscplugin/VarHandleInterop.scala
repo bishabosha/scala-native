@@ -8,7 +8,7 @@ import dotty.tools.dotc.core.Contexts.{Context, ctx}
 import dotty.tools.dotc.core.Flags.*
 import dotty.tools.dotc.core.NameOps.*
 import dotty.tools.dotc.core.Names.*
-import dotty.tools.dotc.core.StdNames.nme
+import dotty.tools.dotc.core.StdNames.{nme, tpnme}
 import dotty.tools.dotc.plugins.PluginPhase
 import dotty.tools.dotc.report
 import dotty.tools.dotc.util.Property.StickyKey
@@ -47,8 +47,6 @@ private[nscplugin] object VarHandleInterop {
   /** Lazily resolved symbols owned by one interop phase instance. */
   class VarHandleMetadata(using Context) {
     private val d = NirDefinitions.get
-
-    lazy val fieldBindingClass: ClassSymbol = requiredClass("scala.scalanative.runtime.NativeVarHandle.FieldBinding")
 
     lazy val primitiveKinds: Map[Symbol, VariableKind] = Map(
       defn.BooleanClass -> VariableKind.Boolean,
@@ -253,33 +251,50 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
         )
     }
 
+  /** A new instance of a final class defined here, at the lookup, for this variable alone.
+   *
+   *  The class says where the variable is; everything else is inherited from the handle class of its kind. A `val` initialized with the lookup gets this class
+   *  as the type of its field (see `NirGenStat.collectExactFieldTypes`), so that the optimizer can resolve and inline an access through it.
+   */
   private def createVarHandle(
+      app: Apply,
       tpe: Type,
-      binding: Tree,
       coordinateClass: Tree,
-      d: NirDefinitions
+      fieldAddress: Tree => Tree
   )(using Context): Tree = {
+    val d = defnNir
     // Opaque aliases can hide a primitive field type outside its companion.
     // Select the implementation using the field's physical representation.
-    val factory = TypeErasure.erasure(tpe).typeSymbol match {
-      case sym if sym == defn.BooleanClass =>
-        d.RuntimeVarHandle_createBooleanHandle
-      case sym if sym == defn.ByteClass   => d.RuntimeVarHandle_createByteHandle
-      case sym if sym == defn.ShortClass  => d.RuntimeVarHandle_createShortHandle
-      case sym if sym == defn.CharClass   => d.RuntimeVarHandle_createCharHandle
-      case sym if sym == defn.IntClass    => d.RuntimeVarHandle_createIntHandle
-      case sym if sym == defn.LongClass   => d.RuntimeVarHandle_createLongHandle
-      case sym if sym == defn.FloatClass  => d.RuntimeVarHandle_createFloatHandle
-      case sym if sym == defn.DoubleClass =>
-        d.RuntimeVarHandle_createDoubleHandle
-      case _ => d.RuntimeVarHandle_createReferenceHandle
+    val parent = TypeErasure.erasure(tpe).typeSymbol match {
+      case sym if sym == defn.BooleanClass => d.RuntimeVarHandleBooleanHandleClass
+      case sym if sym == defn.ByteClass    => d.RuntimeVarHandleByteHandleClass
+      case sym if sym == defn.ShortClass   => d.RuntimeVarHandleShortHandleClass
+      case sym if sym == defn.CharClass    => d.RuntimeVarHandleCharHandleClass
+      case sym if sym == defn.IntClass     => d.RuntimeVarHandleIntHandleClass
+      case sym if sym == defn.LongClass    => d.RuntimeVarHandleLongHandleClass
+      case sym if sym == defn.FloatClass   => d.RuntimeVarHandleFloatHandleClass
+      case sym if sym == defn.DoubleClass  => d.RuntimeVarHandleDoubleHandleClass
+      case _                               => d.RuntimeVarHandleReferenceHandleClass
+    }
+    val owner = ctx.owner
+    val cls = newNormalizedClassSymbol(owner, tpnme.ANON_CLASS, Synthetic | Final, List(parent.typeRef), coord = app.span)
+    val constr = newConstructor(cls, Synthetic, Nil, Nil).entered
+
+    def implement(name: String)(body: List[Tree] => Tree): Tree = {
+      val inherited = parent.requiredMethod(name)
+      val method = newSymbol(cls, inherited.name, Synthetic | Method | Override | Final, inherited.info, coord = app.span).entered.asTerm
+      DefDef(method, paramss => body(paramss.flatten).changeOwner(owner, method))
     }
 
-    val args = List(binding, coordinateClass) ++
-      (if factory == d.RuntimeVarHandle_createReferenceHandle then List(Literal(Constant(tpe)))
-       else Nil)
-    // Factories expose the JDK-independent protocol so nativelib can target Java 8.
-    TypeApply(Select(Apply(ref(factory), args), nme.asInstanceOf_), List(TypeTree(d.VarHandleClass.typeRef)))
+    val members =
+      List(
+        implement("fieldAddress")(params => fieldAddress(params.head)),
+        implement("coordinateType")(_ => coordinateClass)
+      ) ++ Option.when(parent == d.RuntimeVarHandleReferenceHandleClass)(implement("variableType")(_ => Literal(Constant(tpe))))
+
+    val handle = Block(ClassDef(cls, DefDef(constr), members) :: Nil, New(cls.typeRef, Nil))
+    // The typer sees the JDK's VarHandle, which the classes of the Native runtime do not extend.
+    TypeApply(Select(handle, nme.asInstanceOf_), List(TypeTree(d.VarHandleClass.typeRef)))
   }
 
   private def classLiteral(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Type] = tree match {
@@ -428,22 +443,13 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
         ),
         List(target, Literal(Constant(fieldName)))
       ).withAttachment(VarHandleInterop.ResolvedField, fieldSym)
-    val bindingType = varHandleMetadata.fieldBindingClass.typeRef
-    val lambdaType = MethodType(List(termName("varHandleTarget")))(
-      _ => List(defn.ObjectType),
-      _ => defnNir.RawPtrClass.typeRef
-    )
-    def binding(body: List[Tree] => Tree): Tree = {
-      val method = newAnonFun(ctx.owner, lambdaType)
-      Closure(method, params => body(params.head).changeOwner(ctx.owner, method), targetType = bindingType)
-    }
     if isStatic then {
       val module = targetType.typeSymbol.companionModule
       if module == NoSymbol then
         return fail(
           s"VarHandle cannot resolve static field owner for $fieldName"
         )
-      val staticRawPtr = Apply(
+      def staticRawPtr = Apply(
         TypeApply(
           ref(defnNir.Intrinsics_classFieldRawPtr),
           List(TypeTree(targetType))
@@ -456,29 +462,20 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
           Literal(Constant(fieldName))
         )
       ).withAttachment(NirDefinitions.NonErasedType, targetType)
-      val fieldBinding = binding(_ => staticRawPtr)
+      createVarHandle(app, fieldType, Literal(Constant(null)), _ => staticRawPtr)
+    } else
       createVarHandle(
+        app,
         fieldType,
-        fieldBinding,
-        Literal(Constant(null)),
-        defnNir
-      )
-    } else {
-      val fieldBinding = binding(params =>
-        rawPtr(
-          TypeApply(
-            Select(params.head, nme.asInstanceOf_),
-            List(TypeTree(coordinateType))
-          )
-        )
-      )
-      createVarHandle(
-        fieldType,
-        fieldBinding,
         Literal(Constant(coordinateType)),
-        defnNir
+        receiver =>
+          rawPtr(
+            TypeApply(
+              Select(receiver, nme.asInstanceOf_),
+              List(TypeTree(coordinateType))
+            )
+          )
       )
-    }
   }
 
   protected def rewriteVarHandleAccess(
@@ -572,8 +569,12 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
             ) != VariableKind.Reference && variableKind(app.tpe) == VariableKind.Reference then
           Some(boxingMethod(variableType)).filter(_.info.finalResultType <:< app.tpe.widenDealias)
         else None
+      // Reference operands need not have the same static type: each is asked
+      // of the handle, which accepts the subclasses of its variable's type.
+      val referenceOperands =
+        operands.nonEmpty && operands.forall(t => variableKind(t.tpe) == VariableKind.Reference)
       val incompatibleOperands =
-        operands.exists(t => !(t.tpe.widenDealias =:= variableType))
+        !referenceOperands && operands.exists(t => !(t.tpe.widenDealias =:= variableType))
       val incompatibleResult = returnsValue && !discardedResult &&
         variableKind(app.tpe) != variableKind(
           variableType
@@ -680,6 +681,12 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
           }
       }
 
+      def check(method: String, operandType: Type): Tree =
+        Apply(
+          Select(access, d.NativeVarHandleClass.requiredMethod(method).name),
+          List(Literal(Constant(operandType)))
+        )
+
       def declaredType(tree: Option[Tree]): Tree =
         Literal(Constant(tree.fold(defn.UnitType)(_.tpe.widenDealias)))
 
@@ -703,15 +710,17 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
         else if incompatibleOperands || incompatibleResult then typedAccess
         else
           If(
-            Apply(
-              Select(
-                access,
-                d.NativeVarHandleClass
-                  .requiredMethod("isExactVariableType")
-                  .name
-              ),
-              List(Literal(Constant(variableType)))
-            ),
+            if referenceOperands then
+              operands
+                .map(_.tpe.widenDealias)
+                // One check for each class; arrays share a type symbol, so compare the erased types.
+                .foldLeft(List.empty[Type]) { (distinct, operandType) =>
+                  if distinct.exists(TypeErasure.erasure(_) =:= TypeErasure.erasure(operandType)) then distinct
+                  else distinct :+ operandType
+                }
+                .map(operandType => check("acceptsReference", operandType))
+                .reduce((accepted, next) => accepted.select(defn.Boolean_&&).appliedTo(next))
+            else check("isExactVariableType", variableType),
             typedAccess,
             adapted
           )

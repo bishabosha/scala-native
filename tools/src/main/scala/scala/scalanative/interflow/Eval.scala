@@ -270,7 +270,28 @@ private[interflow] trait Eval { self: Interflow =>
                     && !refty.isNullable =>
                 eval(nir.Op.Unbox(nir.Type.Ref(refty.className), rawObj))
               case _ =>
-                emit(nir.Op.Fieldload(ty, materialize(obj), name))
+                // A field can be defined with a more precise type than the
+                // one this use was compiled against: the class of a value
+                // loaded from it is then known, as it is for an allocation.
+                val loadty =
+                  if (fld.ty != ty && Sub.is(fld.ty, ty)) fld.ty else ty
+                val holdsOneInstance = fld.attrs.isFinal && (loadty match {
+                  case refty: nir.Type.Ref => refty.isExact && !refty.isNullable
+                  case _                   => false
+                })
+                val objNotNull = objty match {
+                  case refty: nir.Type.RefKind => !refty.isNullable
+                  case _                       => false
+                }
+                // Such a field is assigned once, a new instance of the class
+                // (see NirGenStat.collectExactFieldTypes in the compiler
+                // plugin). What is done with the value is usually decided by
+                // its class alone, so the load is left for the uses that
+                // need the instance itself.
+                if (holdsOneInstance && objNotNull)
+                  delay(nir.Op.Fieldload(loadty, obj, name))
+                else
+                  emit(nir.Op.Fieldload(loadty, materialize(obj), name))
             }
         }
       case nir.Op.Fieldstore(ty, obj, name @ FieldRef(cls, fld), value) =>
@@ -279,6 +300,20 @@ private[interflow] trait Eval { self: Interflow =>
             values(fld.index) = eval(value)
             nir.Val.Unit
           case obj =>
+            // A load of the field that was left for later, or whose result
+            // is reused, must not stand for a read that follows this store.
+            def loadsField(op: nir.Op) = op match {
+              case nir.Op.Fieldload(_, _, `name`) => true
+              case _                              => false
+            }
+            state.delayed.keys
+              .filter(loadsField)
+              .toList
+              .foreach(state.delayed.remove)
+            state.emitted.keys
+              .filter(loadsField)
+              .toList
+              .foreach(state.emitted.remove)
             emit(
               nir.Op
                 .Fieldstore(
@@ -1112,6 +1147,11 @@ private[interflow] trait Eval { self: Interflow =>
               _: nir.Op.Classalloc | _: nir.Op.Arrayalloc | _: nir.Op.Box,
               _
             ) =>
+          true
+        // The constructor of a Scala 3 module refers to the module by name
+        // where it stores its fields: that is the instance being initialized.
+        case nir.Inst.Let(_, nir.Op.Module(name), _)
+            if name == defn.name.owner =>
           true
         case inst @ nir.Inst.Let(_, nir.Op.Module(name), _) =>
           if (!visiting.contains(name)) {

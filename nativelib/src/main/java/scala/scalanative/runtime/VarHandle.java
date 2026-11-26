@@ -16,6 +16,23 @@ import scala.scalanative.runtime.NativeVarHandle.FieldBinding;
 public final class VarHandle {
   private VarHandle() {}
 
+  /** The classes that the lowering of a lookup extends, one for each kind of variable. */
+  public static abstract class Handle {
+    public abstract RawPtr fieldAddress(Object receiver);
+    public abstract Class<?> coordinateType();
+  }
+  public static abstract class BooleanHandle extends Handle {}
+  public static abstract class ByteHandle extends Handle {}
+  public static abstract class ShortHandle extends Handle {}
+  public static abstract class CharHandle extends Handle {}
+  public static abstract class IntHandle extends Handle {}
+  public static abstract class LongHandle extends Handle {}
+  public static abstract class FloatHandle extends Handle {}
+  public static abstract class DoubleHandle extends Handle {}
+  public static abstract class ReferenceHandle extends Handle {
+    protected abstract Class<?> variableType();
+  }
+
   public static NativeVarHandle createBooleanHandle(FieldBinding binding, Class<?> coordinateType) { throw new AssertionError("stub"); }
   public static NativeVarHandle createByteHandle(FieldBinding binding, Class<?> coordinateType) { throw new AssertionError("stub"); }
   public static NativeVarHandle createShortHandle(FieldBinding binding, Class<?> coordinateType) { throw new AssertionError("stub"); }

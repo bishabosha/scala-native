@@ -164,4 +164,55 @@ private[scalanative] object ControlFlow {
 
     buf.toSeq
   }
+
+  /** Removes the dead blocks, and appends to each block the one it jumps to
+   *  when nothing else does.
+   *
+   *  Inlining leaves such chains behind where the branches of the callee were
+   *  decided: they cost nothing at run time, but they count in the size by
+   *  which a function is judged small enough to be inlined itself.
+   */
+  def mergeLinearBlocks(insts: Seq[Inst]): Seq[Inst] = {
+    val cfg = ControlFlow.Graph(insts)
+    val buf = new nir.InstructionBuilder()(Fresh(insts))
+
+    def continuation(block: Block): Option[(Block, Seq[Val])] =
+      block.insts.last match {
+        case Inst.Jump(Next.Label(id, args)) =>
+          val target = cfg.find(id)
+          if (!target.isEntry && (target ne block) &&
+              target.inEdges.size == 1 && target.params.size == args.size)
+            Some((target, args))
+          else None
+        case _ => None
+      }
+
+    val continued =
+      cfg.all.flatMap(continuation(_).map(_._1.id)).toSet
+
+    cfg.all.foreach { head =>
+      if (!continued(head.id)) {
+        buf += head.label
+        var block = head
+        var next = continuation(block)
+        while (next.nonEmpty) {
+          val (target, args) = next.get
+          val jump = block.insts.last
+          buf ++= block.insts.init
+          target.params.zip(args).foreach {
+            case (param, arg) =>
+              buf += Inst.Let(param.id, Op.Copy(arg), Next.None)(
+                jump.pos,
+                ScopeId.TopLevel
+              )
+          }
+          block = target
+          next = continuation(block)
+        }
+        buf ++= block.insts
+      }
+    }
+
+    buf.toSeq
+  }
 }

@@ -85,15 +85,24 @@ private[interflow] trait Intrinsics { self: Interflow =>
         }
       case nir.Global.Member(Class, nir.Rt.IsAssignableFromSig) =>
         val args = rawArgs.map(eval)
-        args match {
-          case Seq(
-                nir.Val.Global(ScopeRef(linfo), lty),
-                nir.Val.Global(ScopeRef(rinfo), rty)
-              ) if lty == nir.Rt.Class && rty == nir.Rt.Class =>
-            Some(nir.Val.Bool(rinfo.is(linfo)))
+        // A class constant is either the global of the class or a literal
+        def constant(value: nir.Val): Option[ScopeInfo] = value match {
+          case nir.Val.Global(ScopeRef(info), ty) if ty == nir.Rt.Class =>
+            Some(info)
+          case nir.Val.ClassOf(ScopeRef(info)) => Some(info)
+          case _                               => None
+        }
+        val folded = args match {
+          case Seq(l, r) =>
+            for (linfo <- constant(l); rinfo <- constant(r))
+              yield nir.Val.Bool(rinfo.is(linfo))
           case _ =>
             None
         }
+        // Keep the call when the classes are not known here: once its body
+        // is inlined, a caller that this code is inlined into in turn, and
+        // that passes it constants, has nothing left to fold.
+        folded.orElse(Some(emit(args)))
       case nir.Global.Member(Class, nir.Rt.GetNameSig) =>
         val args = rawArgs.map(eval)
         args match {

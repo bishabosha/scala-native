@@ -19,21 +19,41 @@ object VarHandle {
   import MemoryOrder._
 
   // Shared dispatch and memory ordering
-  private abstract class Handle[T](binding: FieldBinding, protected val variableType: Class[_], coordinateType: Class[_], exactBehavior: Boolean)
-      extends java.lang.invoke._VarHandle
-      with VarHandleAdaptation {
-    protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle
+
+  /** Base of every field handle.
+   *
+   *  The compiler plugin defines one final subclass for each lookup it resolves: the subclass only says where the variable is (`fieldAddress`) and what its
+   *  coordinate is. A `val` initialized with a lookup is given that subclass as the type of its field, so the optimizer knows the class of the handle at each
+   *  access, resolves the calls of the access protocol statically and inlines them down to the atomic operation. Nothing that an access needs is therefore kept
+   *  in an instance field: it would have to be loaded at run time.
+   */
+  abstract class Handle[T] extends java.lang.invoke._VarHandle with VarHandleAdaptation {
+
+    /** Address of the variable. `receiver` is ignored by handles of static fields. */
+    def fieldAddress(receiver: AnyRef): RawPtr
+
+    /** Class of the receiver, or null for a static field. */
+    def coordinateType(): Class[_]
+
+    /** A handle to the same variable that keeps its description in fields, for the invocation behaviors that are chosen at run time. */
+    protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle
+
+    private def rebind(exact: Boolean): java.lang.invoke._VarHandle =
+      bind(new FieldBinding { def pointer(receiver: AnyRef): RawPtr = fieldAddress(receiver) }, coordinateType(), exact)
 
     override def varType(): Class[_] = variableType
-    override def coordinateTypes(): java.util.List[Class[_]] =
-      if (coordinateType == null) java.util.Collections.emptyList[Class[_]]()
-      else java.util.Collections.singletonList[Class[_]](coordinateType)
+    override def coordinateTypes(): java.util.List[Class[_]] = {
+      val coordinate = coordinateType()
+      if (coordinate == null) java.util.Collections.emptyList[Class[_]]()
+      else java.util.Collections.singletonList[Class[_]](coordinate)
+    }
 
-    override def hasInvokeExactBehavior(): Boolean = exactBehavior
+    // Only the handles made by `bind` are exact: they override this and `validateInvocation`.
+    override def hasInvokeExactBehavior(): Boolean = false
     override def withInvokeBehavior(): java.lang.invoke._VarHandle =
-      if (!exactBehavior) this else copyWithBehavior(false)
+      if (!hasInvokeExactBehavior()) this else rebind(false)
     override def withInvokeExactBehavior(): java.lang.invoke._VarHandle =
-      if (exactBehavior) this else copyWithBehavior(true)
+      if (hasInvokeExactBehavior()) this else rebind(true)
 
     override def toString(): String = s"VarHandle[varType=${variableType.getName}, coord=${coordinateTypes()}]"
 
@@ -56,13 +76,23 @@ object VarHandle {
         expected: Class[_],
         value: Class[_],
         result: Class[_]
+    ): Unit = validate(coordinateType(), exactBehavior = false, operation, coordinate, expected, value, result)
+
+    @alwaysinline protected final def validate(
+        coordinateType: Class[_],
+        exactBehavior: Boolean,
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
     ): Unit = {
       import AccessOperation._
-      val noType = classOf[Unit]
       // Coordinate arity is part of the signature in both invocation modes.
       if ((coordinateType == null) != (coordinate == null))
         signatureMismatch("access with incompatible coordinates")
       if (exactBehavior) {
+        val noType = classOf[Unit]
         val expectedResult = (operation: @switch) match {
           case Set                   => noType
           case Compare | WeakCompare => classOf[Boolean]
@@ -94,7 +124,7 @@ object VarHandle {
         else name
       throw new java.lang.invoke.WrongMethodTypeException(s"cannot perform $operation on a field of type $fieldType; unsupported type conversion")
     }
-    @alwaysinline protected def pointer(receiver: AnyRef): Ptr[T] = fromRawPtr[T](binding.pointer(receiver))
+    @alwaysinline protected final def pointer(receiver: AnyRef): Ptr[T] = fromRawPtr[T](fieldAddress(receiver))
   }
   @alwaysinline private def order(mode: MemoryOrder): memory_order = (mode: @switch) match {
     case Plain    => memory_order_relaxed
@@ -113,9 +143,10 @@ object VarHandle {
   }
 
   // Boolean fields
-  private final class BooleanHandle(binding: FieldBinding, coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[Boolean](binding, classOf[Boolean], coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new BooleanHandle(binding, coordinateType, exact)
+  abstract class BooleanHandle extends Handle[Boolean] {
+    override protected def variableType: Class[_] = classOf[Boolean]
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundBooleanHandle(binding, coordinateType, exact)
 
     @scala.scalanative.annotation.alwaysinline
     override protected def invokeAdaptedOperation(
@@ -167,10 +198,25 @@ object VarHandle {
     }
   }
 
+  private final class BoundBooleanHandle(binding: FieldBinding, coordinate: Class[_], exact: Boolean) extends BooleanHandle {
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
   // Byte fields
-  private final class ByteHandle(binding: FieldBinding, coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[Byte](binding, classOf[Byte], coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new ByteHandle(binding, coordinateType, exact)
+  abstract class ByteHandle extends Handle[Byte] {
+    override protected def variableType: Class[_] = classOf[Byte]
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundByteHandle(binding, coordinateType, exact)
 
     @scala.scalanative.annotation.alwaysinline
     override protected def invokeAdaptedOperation(
@@ -225,10 +271,25 @@ object VarHandle {
     }
   }
 
+  private final class BoundByteHandle(binding: FieldBinding, coordinate: Class[_], exact: Boolean) extends ByteHandle {
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
   // Short fields
-  private final class ShortHandle(binding: FieldBinding, coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[Short](binding, classOf[Short], coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new ShortHandle(binding, coordinateType, exact)
+  abstract class ShortHandle extends Handle[Short] {
+    override protected def variableType: Class[_] = classOf[Short]
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundShortHandle(binding, coordinateType, exact)
 
     @scala.scalanative.annotation.alwaysinline
     override protected def invokeAdaptedOperation(
@@ -282,10 +343,25 @@ object VarHandle {
     }
   }
 
+  private final class BoundShortHandle(binding: FieldBinding, coordinate: Class[_], exact: Boolean) extends ShortHandle {
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
   // Char fields
-  private final class CharHandle(binding: FieldBinding, coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[Char](binding, classOf[Char], coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new CharHandle(binding, coordinateType, exact)
+  abstract class CharHandle extends Handle[Char] {
+    override protected def variableType: Class[_] = classOf[Char]
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundCharHandle(binding, coordinateType, exact)
 
     @scala.scalanative.annotation.alwaysinline
     override protected def invokeAdaptedOperation(
@@ -342,10 +418,25 @@ object VarHandle {
     }
   }
 
+  private final class BoundCharHandle(binding: FieldBinding, coordinate: Class[_], exact: Boolean) extends CharHandle {
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
   // Int fields
-  private final class IntHandle(binding: FieldBinding, coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[Int](binding, classOf[Int], coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new IntHandle(binding, coordinateType, exact)
+  abstract class IntHandle extends Handle[Int] {
+    override protected def variableType: Class[_] = classOf[Int]
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundIntHandle(binding, coordinateType, exact)
 
     @scala.scalanative.annotation.alwaysinline
     override protected def invokeAdaptedOperation(
@@ -398,10 +489,25 @@ object VarHandle {
     }
   }
 
+  private final class BoundIntHandle(binding: FieldBinding, coordinate: Class[_], exact: Boolean) extends IntHandle {
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
   // Long fields
-  private final class LongHandle(binding: FieldBinding, coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[Long](binding, classOf[Long], coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new LongHandle(binding, coordinateType, exact)
+  abstract class LongHandle extends Handle[Long] {
+    override protected def variableType: Class[_] = classOf[Long]
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundLongHandle(binding, coordinateType, exact)
 
     @scala.scalanative.annotation.alwaysinline
     override protected def invokeAdaptedOperation(
@@ -453,10 +559,25 @@ object VarHandle {
     }
   }
 
+  private final class BoundLongHandle(binding: FieldBinding, coordinate: Class[_], exact: Boolean) extends LongHandle {
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
   // Float fields
-  private final class FloatHandle(binding: FieldBinding, coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[Float](binding, classOf[Float], coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new FloatHandle(binding, coordinateType, exact)
+  abstract class FloatHandle extends Handle[Float] {
+    override protected def variableType: Class[_] = classOf[Float]
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundFloatHandle(binding, coordinateType, exact)
 
     @scala.scalanative.annotation.alwaysinline
     override protected def invokeAdaptedOperation(
@@ -535,10 +656,25 @@ object VarHandle {
     }
   }
 
+  private final class BoundFloatHandle(binding: FieldBinding, coordinate: Class[_], exact: Boolean) extends FloatHandle {
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
   // Double fields
-  private final class DoubleHandle(binding: FieldBinding, coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[Double](binding, classOf[Double], coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new DoubleHandle(binding, coordinateType, exact)
+  abstract class DoubleHandle extends Handle[Double] {
+    override protected def variableType: Class[_] = classOf[Double]
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundDoubleHandle(binding, coordinateType, exact)
 
     @scala.scalanative.annotation.alwaysinline
     override protected def invokeAdaptedOperation(
@@ -615,10 +751,31 @@ object VarHandle {
     }
   }
 
+  private final class BoundDoubleHandle(binding: FieldBinding, coordinate: Class[_], exact: Boolean) extends DoubleHandle {
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
   // Reference fields
-  private final class ReferenceHandle(binding: FieldBinding, variableType: Class[_], coordinateType: Class[_], exactBehavior: Boolean = false)
-      extends Handle[AnyRef](binding, variableType, coordinateType, exactBehavior) {
-    override protected def copyWithBehavior(exact: Boolean): java.lang.invoke._VarHandle = new ReferenceHandle(binding, variableType, coordinateType, exact)
+  abstract class ReferenceHandle extends Handle[AnyRef] {
+    override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
+      new BoundReferenceHandle(binding, variableType, coordinateType, exact)
+
+    // An operand whose static type conforms to the variable's is stored as it is, as is a null.
+    @alwaysinline override def acceptsReference(operandType: Class[_]): Boolean =
+      (operandType eq variableType) || (operandType eq classOf[scala.runtime.Null$]) || variableType.isAssignableFrom(operandType)
+
+    // The variable is never primitive: there is no boxed class to check the result against.
+    @alwaysinline override def getBoxedReference(receiver: AnyRef, resultType: Class[_], mode: MemoryOrder): AnyRef = getReference(receiver, mode)
 
     @alwaysinline private def unboxedRead(receiver: AnyRef, resultType: Class[_], mode: MemoryOrder): AnyRef = {
       if (!VarHandleConversions.canConvert(variableType, resultType)) signatureMismatch(s"get returning ${resultType.getName}")
@@ -680,23 +837,38 @@ object VarHandle {
       (if (mode == Volatile) atomic(receiver).exchange(value) else atomic(receiver).exchange(value, order(mode)))
   }
 
-  // Handle construction
+  private final class BoundReferenceHandle(binding: FieldBinding, variable: Class[_], coordinate: Class[_], exact: Boolean) extends ReferenceHandle {
+    override protected def variableType: Class[_] = variable
+    @alwaysinline override def fieldAddress(receiver: AnyRef): RawPtr = binding.pointer(receiver)
+    override def coordinateType(): Class[_] = coordinate
+    override def hasInvokeExactBehavior(): Boolean = exact
+    @alwaysinline override def validateInvocation(
+        operation: AccessOperation,
+        coordinate: Class[_],
+        expected: Class[_],
+        value: Class[_],
+        result: Class[_]
+    ): Unit =
+      validate(this.coordinate, exact, operation, coordinate, expected, value, result)
+  }
+
+  // Handle construction, for lookups lowered by compilers that do not define a class for each of them
   def createBooleanHandle(binding: FieldBinding, coordinateType: Class[_]): NativeVarHandle =
-    new BooleanHandle(binding, coordinateType)
+    new BoundBooleanHandle(binding, coordinateType, false)
   def createByteHandle(binding: FieldBinding, coordinateType: Class[_]): NativeVarHandle =
-    new ByteHandle(binding, coordinateType)
+    new BoundByteHandle(binding, coordinateType, false)
   def createShortHandle(binding: FieldBinding, coordinateType: Class[_]): NativeVarHandle =
-    new ShortHandle(binding, coordinateType)
+    new BoundShortHandle(binding, coordinateType, false)
   def createCharHandle(binding: FieldBinding, coordinateType: Class[_]): NativeVarHandle =
-    new CharHandle(binding, coordinateType)
+    new BoundCharHandle(binding, coordinateType, false)
   def createIntHandle(binding: FieldBinding, coordinateType: Class[_]): NativeVarHandle =
-    new IntHandle(binding, coordinateType)
+    new BoundIntHandle(binding, coordinateType, false)
   def createLongHandle(binding: FieldBinding, coordinateType: Class[_]): NativeVarHandle =
-    new LongHandle(binding, coordinateType)
+    new BoundLongHandle(binding, coordinateType, false)
   def createFloatHandle(binding: FieldBinding, coordinateType: Class[_]): NativeVarHandle =
-    new FloatHandle(binding, coordinateType)
+    new BoundFloatHandle(binding, coordinateType, false)
   def createDoubleHandle(binding: FieldBinding, coordinateType: Class[_]): NativeVarHandle =
-    new DoubleHandle(binding, coordinateType)
+    new BoundDoubleHandle(binding, coordinateType, false)
   def createReferenceHandle(binding: FieldBinding, coordinateType: Class[_], variableType: Class[_]): NativeVarHandle =
-    new ReferenceHandle(binding, variableType, coordinateType)
+    new BoundReferenceHandle(binding, variableType, coordinateType, false)
 }
