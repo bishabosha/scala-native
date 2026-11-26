@@ -312,11 +312,13 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
 
   /** What the tree was written as, where it only names or wraps it: the literals of a lookup are looked for in this. */
   private def written(tree: Tree, depth: Int = 0)(using Context): Tree = tree match {
-    case Inlined(_, Nil, inner)                                          => written(inner, depth)
-    case Typed(inner, _)                                                 => written(inner, depth)
-    case Block(Nil, inner)                                               => written(inner, depth)
-    case name: Ident if depth < 16 && lookupValues.contains(name.symbol) => written(lookupValues(name.symbol), depth + 1)
-    case _                                                               => tree
+    case Inlined(_, Nil, inner) => written(inner, depth)
+    case Typed(inner, _)        => written(inner, depth)
+    case Block(Nil, inner)      => written(inner, depth)
+    // The value of an opaque type is cast to the type it has inside an inline method.
+    case TypeApply(Select(inner, name), _) if name == nme.asInstanceOf_ || name == nme.asInstanceOfPM => written(inner, depth)
+    case name: Ident if depth < 16 && lookupValues.contains(name.symbol)                              => written(lookupValues(name.symbol), depth + 1)
+    case _                                                                                            => tree
   }
 
   private def classLiteral(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Type] = written(tree) match {
@@ -545,7 +547,7 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
       case _            => return fail(s"VarHandle.$name has an unsupported call shape")
     }
 
-    def invoke(mode: AccessMode): Tree = {
+    def invoke(mode: AccessMode, receiver: Tree, args: List[Tree]): Tree = {
       val method = mode.operation
       def protocolValue(symbol: Symbol): Tree = Literal(Constant(constant(symbol)))
       val extra = mode.bitwiseOperation.toList.map(protocolValue) ::: List(protocolValue(mode.memoryOrder))
@@ -755,8 +757,49 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
       )
     }
 
+    /* The optimizer leaves a method that has an exception handler as it is: an access written in one would stay the
+     * whole protocol, dispatched on the handle. When the handle is a val, the access is therefore put in a method of
+     * its own, which reads the val itself. That method is optimized down to the operation on the field wherever it is
+     * called from, and is small enough by then to be inlined into the callers that are optimized.
+     *
+     * The val is then read after the operands are evaluated and not before them, which can only be told apart by
+     * operands that observe whether the object that keeps the handle is initialized.
+     */
+    def outlined(mode: AccessMode, handle: Tree): Tree = {
+      val discarded = app.hasAttachment(DiscardedResult) && !(app.tpe =:= defn.UnitType)
+      val resultType = if discarded then defn.UnitType else app.tpe.widenDealias
+      val owner = ctx.owner
+      val method = newSymbol(
+        owner,
+        NameKinds.UniqueName.fresh(termName("varHandleAccess")),
+        Synthetic | Method,
+        MethodType(args.indices.map(index => termName(s"argument$index")).toList, args.map(_.tpe.widenDealias), resultType),
+        coord = app.span
+      ).asTerm
+      val definition = DefDef(
+        method,
+        paramss => {
+          val access = invoke(mode, handle, paramss.head)
+          (if resultType =:= defn.UnitType then Block(List(access), Literal(Constant(()))) else access).changeOwner(owner, method)
+        }
+      )
+      val call = Apply(ref(method), args)
+      Block(List(definition), if discarded then Block(List(call), Literal(Constant(null))) else call)
+    }
+
+    /** The val that the handle is read from, if the access names one, also through the values of an inline method. */
+    def handleVal: Option[Tree] = {
+      val handle = written(receiver)
+      val symbol = handle.symbol
+      val isVal = symbol.exists && symbol.isTerm && symbol.owner.isClass && !symbol.isOneOf(Mutable | Lazy | Method | Module)
+      // A discarded result of a primitive type has no value to stand for it at the call.
+      val representable = !app.hasAttachment(DiscardedResult) || (app.tpe =:= defn.UnitType) ||
+        variableKind(app.tpe) == VariableKind.Reference
+      Option.when(isVal && representable && isIdempotentExpr(handle))(handle)
+    }
+
     metadata.accessModes.get(accessMethod.name) match {
-      case Some(mode) => invoke(mode)
+      case Some(mode) => handleVal.fold(invoke(mode, receiver, args))(outlined(mode, _))
       case None       => app
     }
   }

@@ -306,6 +306,101 @@ class VarHandleInliningTest extends OptimizerSpec {
       )
     }
 
+  /** The optimizer does not process a method that has an exception handler. An
+   *  access written in one, here also through the inline methods of a wrapper,
+   *  is a call of a method that is the operation on the field.
+   */
+  @Test def methodsWithExceptionHandlers(): Unit = {
+    Assume.assumeTrue(
+      "only the Scala 3 plugin defines a class for each lookup",
+      scala.util.Properties.versionNumberString.startsWith("3.")
+    )
+    optimize(
+      entry = "Test",
+      sources = Map(
+        "Test.scala" ->
+          s"""|import java.lang.invoke.{MethodHandles, VarHandle}
+              |opaque type Flag[C <: AnyRef] = VarHandle
+              |object Flag {
+              |  inline def apply[C <: AnyRef](inline handle: VarHandle): Flag[C] = handle
+              |  extension [C <: AnyRef](field: Flag[C]) {
+              |    inline def enter(owner: C): Boolean = field.compareAndSet(owner: AnyRef, false, true)
+              |    inline def leave(owner: C): Unit = field.setRelease(owner: AnyRef, false)
+              |  }
+              |}
+              |final class Counter {
+              |  @volatile private var count: Int = 0
+              |  @volatile private var entered: Boolean = false
+              |  @noinline def direct(body: Runnable): Int =
+              |    try { body.run(); Counter.COUNT.getAndAdd(this, 1) }
+              |    finally Counter.COUNT.setVolatile(this, 0)
+              |  @noinline def wrapped(body: Runnable): Unit = {
+              |    if (!Counter.ENTERED.enter(this)) throw new IllegalStateException
+              |    try body.run()
+              |    finally Counter.ENTERED.leave(this)
+              |  }
+              |}
+              |object Counter {
+              |  val COUNT: VarHandle = ${lookup("count", "Int")}
+              |  val ENTERED: Flag[Counter] = Flag(${lookup(
+               "entered",
+               "Boolean"
+             )})
+              |}
+              |object Test {
+              |  $prelude
+              |  def main(args: Array[String]): Unit = {
+              |    val c = counter()
+              |    val body: Runnable = () => ints += 1
+              |    ints += c.direct(body)
+              |    c.wrapped(body)
+              |  }
+              |}
+              |""".stripMargin
+      ),
+      setupConfig = _.withMode(build.Mode.releaseFast)
+    ) {
+      case (_, result) =>
+        def named(owner: String, name: String) = result.defns.collect {
+          case defn: nir.Defn.Define
+              if defn.name.top.id == owner && (defn.name.sig.unmangled match {
+                case nir.Sig.Method(id, _, _) => id.startsWith(name)
+                case _                        => false
+              }) =>
+            defn
+        }
+        List("direct" -> 2, "wrapped" -> 2).foreach {
+          case (name, accesses) =>
+            val Seq(method) = named("Counter", name)
+            assertFalse(
+              s"the fixture must not be optimized: $name",
+              method.attrs.opt == nir.Attr.DidOpt
+            )
+            val code = new Code(method)
+            // Each access is one call, of a method of this class, and the
+            // handle is neither read nor dispatched on here.
+            assertEquals(
+              s"accesses of $name" + code.context,
+              accesses,
+              code.callsOf("Counter", "varHandleAccess")
+            )
+            code.assertNoHandleProtocol()
+        }
+        val accesses = named("Counter", "varHandleAccess").map(new Code(_))
+        assertEquals(4, accesses.size)
+        accesses.foreach(_.assertNothingOfTheHandles())
+        assertEquals(
+          List(
+            "compare_exchange_strong_bool",
+            "fetch_add_int",
+            "store_explicit_bool",
+            "store_int"
+          ),
+          accesses.flatMap(_.atomicOperations).sorted.toList
+        )
+    }
+  }
+
   private def check(mode: build.Mode, source: String)(
       assertions: Code => Unit
   ): Unit = {
@@ -363,8 +458,18 @@ object VarHandleInliningTest {
      *  consistent loads and stores, which are instructions and are named here
      *  as the functions they are used instead of.
      */
-    def assertAtomicCalls(expected: String*): Unit = {
-      val prefix = "scalanative_atomic_"
+    private val atomicPrefix = "scalanative_atomic_"
+    private def atomicFunction(name: nir.Global.Member): Option[String] =
+      if (!name.sig.isExtern) None
+      else
+        name.sig.unmangled match {
+          case nir.Sig.Extern(id)
+              if id.startsWith(atomicPrefix) && !id.contains("memory_order") =>
+            Some(id.stripPrefix(atomicPrefix))
+          case _ => None
+        }
+
+    def atomicOperations: Seq[String] = {
       def suffix(ty: nir.Type) = ty match {
         case nir.Type.Bool       => "bool"
         case nir.Type.Int        => "int"
@@ -372,23 +477,51 @@ object VarHandleInliningTest {
         case _: nir.Type.RefKind => "intptr"
         case other               => other.show
       }
-      def function(name: nir.Global.Member): Option[String] =
-        if (!name.sig.isExtern) None
-        else
-          name.sig.unmangled match {
-            case nir.Sig.Extern(id)
-                if id.startsWith(prefix) && !id.contains("memory_order") =>
-              Some(id.stripPrefix(prefix))
-            case _ => None
-          }
       val seqCst = Some(nir.MemoryOrder.SeqCst)
-      val atomic = ops.flatMap {
+      ops.flatMap {
         case nir.Op.Call(_, nir.Val.Global(name: nir.Global.Member, _), _) =>
-          function(name)
+          atomicFunction(name)
         case nir.Op.Load(ty, _, `seqCst`)     => Some("load_" + suffix(ty))
         case nir.Op.Store(ty, _, _, `seqCst`) => Some("store_" + suffix(ty))
         case _                                => None
       }
+    }
+
+    /** The number of methods of `owner` named `name...` that are called; a
+     *  `finally` is there twice, for the normal and the exceptional path.
+     */
+    def callsOf(owner: String, name: String): Int = calls
+      .filter { called =>
+        called.top.id == owner && (called.sig.unmangled match {
+          case nir.Sig.Method(id, _, _) => id.startsWith(name)
+          case _                        => false
+        })
+      }
+      .distinct
+      .size
+
+    /** No call or dispatch into the classes of the handles. */
+    def assertNoHandleProtocol(): Unit = {
+      assertEquals(
+        "calls through a handle" + context,
+        Nil,
+        calls.filter(_.top.id.contains("VarHandle")).toList
+      )
+      assertEquals(
+        "dispatch on a handle" + context,
+        Nil,
+        ops.collect {
+          case op @ nir.Op.Method(nir.Of(ty: nir.Type.Ref), _)
+              if ty.name.id.contains("VarHandle") ||
+                ty.name.id.contains("$anon$") =>
+            op
+        }.toList
+      )
+    }
+
+    def assertAtomicCalls(expected: String*): Unit = {
+      val atomic = atomicOperations
+      def function(name: nir.Global.Member) = atomicFunction(name)
       assertEquals(
         "atomic operations" + context,
         expected.toList,
