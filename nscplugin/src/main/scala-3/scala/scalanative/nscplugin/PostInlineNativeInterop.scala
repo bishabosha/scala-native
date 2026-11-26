@@ -53,16 +53,24 @@ class PostInlineNativeInterop extends PluginPhase with VarHandleInterop {
       case _ => ctx
     }
 
+  override def prepareForUnit(tree: Tree)(using Context): Context = {
+    forgetVarHandleLookupValues()
+    ctx
+  }
+
   override def prepareForBlock(tree: Block)(using Context): Context = {
     tree.stats.foreach(discardVarHandleResult)
+    tree.stats.foreach(recordVarHandleLookupValue)
     layoutScope(tree.stats)
   }
 
   override def prepareForDefDef(tree: DefDef)(using Context): Context =
     layoutScope(tree.paramss.flatten)
 
-  override def prepareForInlined(tree: Inlined)(using Context): Context =
+  override def prepareForInlined(tree: Inlined)(using Context): Context = {
+    tree.bindings.foreach(recordVarHandleLookupValue)
     layoutScope(tree.bindings)
+  }
 
   private def layoutScope(trees: List[Tree])(using Context): Context = {
     // Post-typer traversal retains owners and imports, but not local implicit scopes.

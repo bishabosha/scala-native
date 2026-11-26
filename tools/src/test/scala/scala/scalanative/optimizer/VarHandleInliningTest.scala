@@ -358,20 +358,53 @@ object VarHandleInliningTest {
         name
     }
 
-    /** The calls of the C atomic operations are these, in this order. */
+    /** The atomic operations are these, in this order: the calls of the C
+     *  functions, named as they are without their prefix, and the sequentially
+     *  consistent loads and stores, which are instructions and are named here
+     *  as the functions they are used instead of.
+     */
     def assertAtomicCalls(expected: String*): Unit = {
       val prefix = "scalanative_atomic_"
-      val atomic = calls
-        .map(_.sig.unmangled)
-        .collect {
-          case nir.Sig.Extern(id)
-              if id.startsWith(prefix) && !id.contains("memory_order") =>
-            id.stripPrefix(prefix)
-        }
+      def suffix(ty: nir.Type) = ty match {
+        case nir.Type.Bool       => "bool"
+        case nir.Type.Int        => "int"
+        case nir.Type.Long       => "llong"
+        case _: nir.Type.RefKind => "intptr"
+        case other               => other.show
+      }
+      def function(name: nir.Global.Member): Option[String] =
+        if (!name.sig.isExtern) None
+        else
+          name.sig.unmangled match {
+            case nir.Sig.Extern(id)
+                if id.startsWith(prefix) && !id.contains("memory_order") =>
+              Some(id.stripPrefix(prefix))
+            case _ => None
+          }
+      val seqCst = Some(nir.MemoryOrder.SeqCst)
+      val atomic = ops.flatMap {
+        case nir.Op.Call(_, nir.Val.Global(name: nir.Global.Member, _), _) =>
+          function(name)
+        case nir.Op.Load(ty, _, `seqCst`)     => Some("load_" + suffix(ty))
+        case nir.Op.Store(ty, _, _, `seqCst`) => Some("store_" + suffix(ty))
+        case _                                => None
+      }
       assertEquals(
         "atomic operations" + context,
         expected.toList,
         atomic.toList
+      )
+      // A sequentially consistent load or store is not a call.
+      assertEquals(
+        "calls for a load or a store" + context,
+        Nil,
+        calls
+          .flatMap(function)
+          .filter { id =>
+            (id.startsWith("load_") || id.startsWith("store_")) &&
+            !id.contains("explicit_")
+          }
+          .toList
       )
     }
 

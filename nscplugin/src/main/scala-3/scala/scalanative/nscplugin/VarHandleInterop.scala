@@ -297,19 +297,49 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
     TypeApply(Select(handle, nme.asInstanceOf_), List(TypeTree(d.VarHandleClass.typeRef)))
   }
 
-  private def classLiteral(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Type] = tree match {
+  // The immutable local values in scope, with what they are defined as. A lookup written in an `inline def` gets its
+  // class, name and lookup through such values: the arguments of the call, and the vals of the method's body.
+  private val lookupValues = scala.collection.mutable.HashMap.empty[Symbol, Tree]
+
+  protected def forgetVarHandleLookupValues(): Unit = lookupValues.clear()
+
+  protected def recordVarHandleLookupValue(tree: Tree)(using Context): Unit = tree match {
+    case definition: ValDef if defnNir.VarHandleAvailable =>
+      val symbol = definition.symbol
+      if symbol.exists && symbol.owner.isTerm && !symbol.isOneOf(Mutable | Lazy | Param) && !definition.rhs.isEmpty then lookupValues(symbol) = definition.rhs
+    case _ => ()
+  }
+
+  /** What the tree was written as, where it only names or wraps it: the literals of a lookup are looked for in this. */
+  private def written(tree: Tree, depth: Int = 0)(using Context): Tree = tree match {
+    case Inlined(_, Nil, inner)                                          => written(inner, depth)
+    case Typed(inner, _)                                                 => written(inner, depth)
+    case Block(Nil, inner)                                               => written(inner, depth)
+    case name: Ident if depth < 16 && lookupValues.contains(name.symbol) => written(lookupValues(name.symbol), depth + 1)
+    case _                                                               => tree
+  }
+
+  private def classLiteral(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Type] = written(tree) match {
     case Literal(c) if c.tag == ClazzTag                                => Some(c.typeValue)
     case TypeApply(fun, List(tpe)) if fun.symbol == defn.Predef_classOf =>
       Some(tpe.tpe.widenDealias)
-    case Typed(inner, _)   => classLiteral(inner)
-    case selection: Select =>
+    // The class of a ClassTag that the compiler made for a known class, as an inline method has for a type parameter.
+    case Apply(Select(tag, name), Nil) if name == termName("runtimeClass") => classTagLiteral(tag)
+    case Select(tag, name) if name == termName("runtimeClass")             => classTagLiteral(tag)
+    case selection: Select                                                 =>
       // Only the actual wrapper TYPE symbols denote primitive class tokens.
       // A precise Class[T] type is not proof of a literal value.
       metadata.classTokens.get(selection.symbol)
     case _ => None
   }
 
-  private def provenLookup(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Symbol] = tree match {
+  private def classTagLiteral(tag: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Type] = written(tag) match {
+    case Apply(TypeApply(fun, List(_)), List(runtimeClass)) if fun.symbol.name == nme.apply && fun.symbol.owner == defn.ClassTagModule.moduleClass =>
+      classLiteral(runtimeClass)
+    case _ => None
+  }
+
+  private def provenLookup(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Symbol] = written(tree) match {
     case Apply(fun, Nil) if fun.symbol == defnNir.MethodHandles_lookup                           => Some(ctx.owner.enclosingClass)
     case Apply(fun, List(target, caller)) if fun.symbol == defnNir.MethodHandles_privateLookupIn =>
       for {
@@ -317,9 +347,7 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
         tpe <- classLiteral(target)
         if tpe.typeSymbol.isClass && !tpe.typeSymbol.isPrimitiveValueClass
       } yield tpe.typeSymbol
-    case Typed(inner, _)        => provenLookup(inner)
-    case Inlined(_, Nil, inner) => provenLookup(inner)
-    case _                      => None
+    case _ => None
   }
 
   /* A VarHandle lookup is intentionally not reflective on Native: both the
@@ -362,7 +390,7 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
         )
     }
 
-    val fieldName = args(1) match {
+    val fieldName = written(args(1)) match {
       case Literal(c) if c.tag == StringTag => c.stringValue
       case _                                =>
         return fail("VarHandle field name must be a literal string", args(1))

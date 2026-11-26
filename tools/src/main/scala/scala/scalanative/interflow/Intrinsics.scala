@@ -193,6 +193,28 @@ private[interflow] trait Intrinsics { self: Interflow =>
       case nir.Global.Member(nir.Rt.Runtime.name, nir.Rt.ToRawPtrSig) =>
         val Seq(_, value) = rawArgs
         Some(eval(nir.Op.Unbox(nir.Rt.BoxedPtr, value)))
+      // The C functions for a sequentially consistent load and store of an
+      // atomic are the instructions themselves: emitting those saves the
+      // call, which nothing inlines unless the program is linked with LTO.
+      case nir.Global.Member(_, sig) if sig.isExtern =>
+        val nir.Sig.Extern(id) = sig.unmangled: @unchecked
+        def sequentiallyConsistent(operation: String) =
+          id.startsWith("scalanative_atomic_" + operation + "_") &&
+            !id.contains("_explicit_")
+        val seqCst = Some(nir.MemoryOrder.SeqCst)
+        (ty, rawArgs) match {
+          case (nir.Type.Function(Seq(_), valty), Seq(ptr))
+              if valty != nir.Type.Unit && sequentiallyConsistent("load") =>
+            val address = state.materialize(eval(ptr))
+            Some(state.emit(nir.Op.Load(valty, address, seqCst)))
+          case (nir.Type.Function(Seq(_, valty), _), Seq(ptr, value))
+              if sequentiallyConsistent("store") =>
+            val address = state.materialize(eval(ptr))
+            val stored = state.materialize(eval(value))
+            state.emit(nir.Op.Store(valty, address, stored, seqCst))
+            Some(nir.Val.Unit)
+          case _ => None
+        }
       case nir.Global.Member(nir.Global.Top(className), method) =>
         method.unmangled match {
           case nir.Sig.Method(methodName, _, _) =>

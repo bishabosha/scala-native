@@ -1253,6 +1253,86 @@ class VarHandleTests {
     }
   }
 
+  @Test def lookupsWrittenInInlineMethodsAreResolved(): Unit = {
+    org.junit.Assume.assumeTrue(
+      "inline methods are Scala 3",
+      scala.util.Properties.versionNumberString.startsWith("3.")
+    )
+    compileAndLoad(
+      "InlineLookups.scala" ->
+        """import java.lang.invoke.{MethodHandles, VarHandle}
+          |import scala.compiletime.{constValue, summonInline}
+          |import scala.reflect.ClassTag
+          |object Fields {
+          |  // the class from the tag of a type parameter, the name from a type
+          |  inline def tagged[C <: AnyRef, N <: String & Singleton]: VarHandle = {
+          |    val owner = summonInline[ClassTag[C]].runtimeClass
+          |    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, constValue[N], classOf[Int])
+          |  }
+          |  // the class and the name from inline parameters
+          |  inline def passed[C <: AnyRef](inline owner: Class[C], inline name: String): VarHandle =
+          |    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, name, classOf[Int])
+          |  // the lookup and the name from local values
+          |  inline def typed[C <: AnyRef](inline owner: Class[C], inline name: String): VarHandle = {
+          |    val lookup = MethodHandles.privateLookupIn(owner, MethodHandles.lookup())
+          |    val field = name
+          |    lookup.findVarHandle(owner, field, classOf[Int])
+          |  }
+          |}
+          |final class Counter {
+          |  private var count: Int = 0
+          |  def current: Int = count
+          |}
+          |object Counter {
+          |  val TAGGED: VarHandle = Fields.tagged[Counter, "count"]
+          |  val PASSED: VarHandle = Fields.passed(classOf[Counter], "count")
+          |  val TYPED: VarHandle = Fields.typed(classOf[Counter], "count")
+          |}
+          |""".stripMargin
+    ) { defns =>
+      // Each is the handle of Counter.count, of a class of its own that the
+      // field is given as its type.
+      List("TAGGED", "PASSED", "TYPED").foreach { field =>
+        val ty = defns.collectFirst {
+          case nir.Defn.Var(_, name, ty, _)
+              if name.top.id == "Counter$" && (name.sig.unmangled match {
+                case nir.Sig.Field(`field`, _) => true
+                case _                         => false
+              }) =>
+            ty
+        }.get
+        ty match {
+          case nir.Type.Ref(handle, true, false) =>
+            val cls = defns.collectFirst {
+              case d: nir.Defn.Class if d.name == handle => d
+            }.get
+            assertEquals(field, Some(HandleClasses.ofKind("Int")), cls.parent)
+            val address = defns.collectFirst {
+              case d: nir.Defn.Define
+                  if d.name.top == handle && (d.name.sig.unmangled match {
+                    case nir.Sig.Method("fieldAddress", _, _) => true
+                    case _                                    => false
+                  }) =>
+                d
+            }.get
+            assertTrue(
+              s"$field must be the address of Counter.count",
+              address.insts.exists {
+                case nir.Inst.Let(_, nir.Op.Field(_, name), _) =>
+                  name.top.id == "Counter" && (name.sig.unmangled match {
+                    case nir.Sig.Field("count", _) => true
+                    case _                         => false
+                  })
+                case _ => false
+              }
+            )
+          case other =>
+            fail(s"$field must have the class of its handle, not ${other.show}")
+        }
+      }
+    }
+  }
+
   @Test def primitiveAccessorsRemainUnboxed(): Unit =
     compileAndLoad(
       "ExactAccess.scala" ->
