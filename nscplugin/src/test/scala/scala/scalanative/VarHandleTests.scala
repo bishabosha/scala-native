@@ -1194,9 +1194,11 @@ class VarHandleTests {
           |import scala.scalanative.annotation.safePublish
           |class ExactFields {
           |  var count = 0
+          |  def viaCompanion(): Int = ExactFields.hidden.getAndAdd(this, 1).asInstanceOf[Int]
           |  val unpublished: VarHandle = MethodHandles.lookup().findVarHandle(classOf[ExactFields], "count", classOf[Int])
           |}
           |object ExactFields {
+          |  private val hidden: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
           |  val inModule: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
           |  var replaced: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
           |  val derived: VarHandle = inModule.withInvokeExactBehavior()
@@ -1243,6 +1245,8 @@ class VarHandleTests {
       // The one value of each of these is the handle of a lookup. Whether
       // it can be read before it is assigned is for the optimizer to find.
       assertExact("ExactFields$", "inModule")
+      // private, and used from the companion class
+      assertExact("ExactFields$", "ExactFields$$$hidden")
       assertExact("ExactFields$", "afterACall")
       assertExact("Published", "kept")
       assertExact("RunsFirst$", "late")

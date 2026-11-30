@@ -586,14 +586,21 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
       case _            => return fail(s"VarHandle.$name has an unsupported call shape")
     }
 
-    def invoke(mode: AccessMode, receiver: Tree, args: List[Tree]): Tree = {
+    // The first protocol parameter is the receiver coordinate; the trailing
+    // parameters are compile-time-selected access-mode arguments.
+    def operandCountOf(mode: AccessMode): Int =
+      mode.operation.info.paramInfoss.flatten.tail.dropRight(mode.bitwiseOperation.size + 1).size
+
+    /** The access as the protocol of the handle.
+     *
+     *  @param declaredCoordinate
+     *    the type that the coordinate has where the access is written, when the argument given here is of another
+     */
+    def invoke(mode: AccessMode, receiver: Tree, args: List[Tree], declaredCoordinate: Option[Type] = None): Tree = {
       val method = mode.operation
       def protocolValue(symbol: Symbol): Tree = Literal(Constant(constant(symbol)))
       val extra = mode.bitwiseOperation.toList.map(protocolValue) ::: List(protocolValue(mode.memoryOrder))
-      // The first protocol parameter is the receiver coordinate; the trailing
-      // parameters are compile-time-selected access-mode arguments.
-      val operandCount =
-        method.info.paramInfoss.flatten.tail.dropRight(extra.size).size
+      val operandCount = operandCountOf(mode)
       val (coordinate, operands) =
         if args.size == operandCount then (Literal(Constant(null)), args)
         else if args.nonEmpty && args.tail.size == operandCount then (boxed(args.head), args.tail)
@@ -767,7 +774,8 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
         Select(access, d.NativeVarHandleClass.requiredMethod("validateInvocation").name),
         List(
           protocolValue(operationSymbol),
-          if args.size == operandCount then Literal(Constant(null)) else declaredType(args.headOption),
+          if args.size == operandCount then Literal(Constant(null))
+          else declaredCoordinate.fold(declaredType(args.headOption))(tpe => Literal(Constant(tpe))),
           declaredType(if operands.size == 2 then operands.headOption else None),
           declaredType(operands.lastOption),
           Literal(Constant(if returnsValue && discardedResult then defn.UnitType else app.tpe.widenDealias))
@@ -808,21 +816,32 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
       val discarded = app.hasAttachment(DiscardedResult) && !(app.tpe =:= defn.UnitType)
       val resultType = if discarded then defn.UnitType else app.tpe.widenDealias
       val owner = ctx.owner
+      // The coordinate is given with the type of its expression, not the one it is widened to where the access is
+      // written (a wrapper passes it as an AnyRef): the method then needs no cast to find the field. The handle is
+      // still told the type it was written with.
+      def unwidened(arg: Tree): Tree = arg match {
+        case Typed(expr, _) if expr.tpe.widenDealias.classSymbol.derivesFrom(defn.ObjectClass) && (expr.tpe <:< arg.tpe) =>
+          unwidened(expr)
+        case _ => arg
+      }
+      val hasCoordinate = args.nonEmpty && args.tail.size == operandCountOf(mode)
+      val operands = if hasCoordinate then unwidened(args.head) :: args.tail else args
+      val declaredCoordinate = Option.when(hasCoordinate)(args.head.tpe.widenDealias)
       val method = newSymbol(
         owner,
         NameKinds.UniqueName.fresh(termName("varHandleAccess")),
         Synthetic | Method,
-        MethodType(args.indices.map(index => termName(s"argument$index")).toList, args.map(_.tpe.widenDealias), resultType),
+        MethodType(args.indices.map(index => termName(s"argument$index")).toList, operands.map(_.tpe.widenDealias), resultType),
         coord = app.span
       ).asTerm
       val definition = DefDef(
         method,
         paramss => {
-          val access = invoke(mode, handle, paramss.head)
+          val access = invoke(mode, handle, paramss.head, declaredCoordinate)
           (if resultType =:= defn.UnitType then Block(List(access), Literal(Constant(()))) else access).changeOwner(owner, method)
         }
       )
-      val call = Apply(ref(method), args)
+      val call = Apply(ref(method), operands)
       Block(List(definition), if discarded then Block(List(call), Literal(Constant(null))) else call)
     }
 

@@ -218,7 +218,10 @@ final class NirDefinitions()(using ctx: Context) {
   @tu lazy val VarHandleBitwiseOperationXor = VarHandleBitwiseOperationModule.requiredMethod("Xor")
   @tu lazy val RuntimeVarHandleModule = requiredModule("scala.scalanative.runtime.VarHandle")
   // One abstract class for each kind of variable; the lowering of a lookup defines a final subclass of one of them.
-  @tu lazy val RuntimeVarHandleHandleClass = getClassIfDefined("scala.scalanative.runtime.VarHandle.Handle")
+  // Looked up as of the typer: where the class is being compiled (the Java library) it is no longer a member of
+  // its object by the time NIR is generated.
+  @tu lazy val RuntimeVarHandleHandleClass =
+    atPhase(core.Phases.typerPhase)(getClassIfDefined("scala.scalanative.runtime.VarHandle.Handle"))
   @tu lazy val RuntimeVarHandleBooleanHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.BooleanHandle")
   @tu lazy val RuntimeVarHandleByteHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.ByteHandle")
   @tu lazy val RuntimeVarHandleShortHandleClass = requiredClass("scala.scalanative.runtime.VarHandle.ShortHandle")

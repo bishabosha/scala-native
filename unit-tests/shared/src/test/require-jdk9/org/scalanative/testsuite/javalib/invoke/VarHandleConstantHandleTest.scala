@@ -65,6 +65,43 @@ class VarHandleConstantHandleTest {
     assertTrue(Node.NAMES.compareAndSet(node, strings, Array("b")))
   }
 
+  @Test def receiverWrittenAsAnAnyRef(): Unit = {
+    val counters = new Counters
+    val previous: Int = Counters.A.getAndAdd(counters: AnyRef, 2)
+    assertEquals(0, previous)
+    assertTrue(Counters.A.compareAndSet(counters: AnyRef, 2, 3))
+    // What is not an instance of the class of the field is found when the
+    // access runs.
+    val other: AnyRef = "text"
+    assertThrows(
+      classOf[ClassCastException], {
+        val read: Int = Counters.A.getAndAdd(other, 1)
+        read
+      }
+    )
+    assertEquals((3, 0, 0), counters.values)
+  }
+
+  @Test def accessModesWithAMemoryOrder(): Unit = {
+    val counters = new Counters
+    Counters.A.setRelease(counters, 1)
+    val acquired: Int = Counters.A.getAcquire(counters)
+    Counters.B.setOpaque(counters, acquired + 1)
+    val opaque: Int = Counters.B.getOpaque(counters)
+    Counters.C.set(counters, opaque + 1)
+    val plain: Int = Counters.C.get(counters)
+    assertEquals((1, 2, 3), counters.values)
+    assertEquals(3, plain)
+
+    val node = new Node
+    Node.NAME.setRelease(node, "released")
+    val name: String = Node.NAME.getAcquire(node)
+    assertEquals("released", name)
+    Node.NAME.setOpaque(node, null)
+    val none: String = Node.NAME.getOpaque(node)
+    assertNull(none)
+  }
+
   @Test def handleGivenToAMethodOperatesOnTheSameField(): Unit = {
     val counters = new Counters
     assertEquals(0, increment(Counters.A, counters))

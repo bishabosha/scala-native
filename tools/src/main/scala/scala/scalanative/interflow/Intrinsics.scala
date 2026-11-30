@@ -193,26 +193,101 @@ private[interflow] trait Intrinsics { self: Interflow =>
       case nir.Global.Member(nir.Rt.Runtime.name, nir.Rt.ToRawPtrSig) =>
         val Seq(_, value) = rawArgs
         Some(eval(nir.Op.Unbox(nir.Rt.BoxedPtr, value)))
-      // The C functions for a sequentially consistent load and store of an
-      // atomic are the instructions themselves: emitting those saves the
-      // call, which nothing inlines unless the program is linked with LTO.
-      case nir.Global.Member(_, sig) if sig.isExtern =>
+      // The C functions for a load and a store of an atomic are the
+      // instructions themselves: emitting those saves the call, which nothing
+      // inlines unless the program is linked with LTO. The functions that
+      // take the memory order are replaced when the order is known: it is
+      // itself the result of a C function, whose call is delayed so that it
+      // can be recognized here and is dropped when nothing else uses it.
+      // Not in a program without multithreading: there the instructions are
+      // compiled to plain loads and stores, which do not do for what C code,
+      // a signal handler or a thread not made by the Java library shares.
+      case nir.Global.Member(_, sig)
+          if sig.isExtern && config.compilerConfig.multithreadingSupport =>
         val nir.Sig.Extern(id) = sig.unmangled: @unchecked
-        def sequentiallyConsistent(operation: String) =
+        val memoryOrderPrefix = "scalanative_atomic_memory_order_"
+        def withoutOrder(operation: String) =
           id.startsWith("scalanative_atomic_" + operation + "_") &&
             !id.contains("_explicit_")
-        val seqCst = Some(nir.MemoryOrder.SeqCst)
+        def withOrder(operation: String) =
+          id.startsWith("scalanative_atomic_" + operation + "_explicit_")
+        def orderOf(order: nir.Val): Option[String] = {
+          // The call that makes the order, also after it was emitted for
+          // another use of the same order.
+          val virtual = order match {
+            case nir.Val.Local(local, _) if local.id >= 0 =>
+              state.loadLocal(local)
+            case _ => order
+          }
+          val call = virtual match {
+            case _: nir.Val.Virtual =>
+              state.delayed.collectFirst {
+                case (call: nir.Op.Call, `virtual`) => call
+              }
+            case _ => None
+          }
+          call
+            .collect {
+              case nir.Op.Call(
+                    _,
+                    nir.Val.Global(nir.Global.Member(_, orderSig), _),
+                    Seq()
+                  ) if orderSig.isExtern =>
+                val nir.Sig.Extern(orderId) = orderSig.unmangled: @unchecked
+                orderId
+            }
+            .collect {
+              case orderId if orderId.startsWith(memoryOrderPrefix) =>
+                orderId.stripPrefix(memoryOrderPrefix)
+            }
+        }
+        def loadOrder(order: nir.Val) = orderOf(order).collect {
+          case "relaxed"             => nir.MemoryOrder.Monotonic
+          case "consume" | "acquire" => nir.MemoryOrder.Acquire
+          case "seq_cst"             => nir.MemoryOrder.SeqCst
+        }
+        def storeOrder(order: nir.Val) = orderOf(order).collect {
+          case "relaxed" => nir.MemoryOrder.Monotonic
+          case "release" => nir.MemoryOrder.Release
+          case "seq_cst" => nir.MemoryOrder.SeqCst
+        }
+        def load(valty: nir.Type, ptr: nir.Val, order: nir.MemoryOrder) = {
+          val address = state.materialize(eval(ptr))
+          Some(state.emit(nir.Op.Load(valty, address, Some(order))))
+        }
+        def store(
+            valty: nir.Type,
+            ptr: nir.Val,
+            value: nir.Val,
+            order: nir.MemoryOrder
+        ) = {
+          val address = state.materialize(eval(ptr))
+          val stored = state.materialize(eval(value))
+          state.emit(nir.Op.Store(valty, address, stored, Some(order)))
+          Some(nir.Val.Unit)
+        }
         (ty, rawArgs) match {
+          case (nir.Type.Function(Seq(), nir.Type.Int), Seq())
+              if id.startsWith(memoryOrderPrefix) =>
+            Some(
+              state.delay(
+                nir.Op.Call(ty, nir.Val.Global(name, nir.Type.Ptr), Seq.empty)
+              )
+            )
           case (nir.Type.Function(Seq(_), valty), Seq(ptr))
-              if valty != nir.Type.Unit && sequentiallyConsistent("load") =>
-            val address = state.materialize(eval(ptr))
-            Some(state.emit(nir.Op.Load(valty, address, seqCst)))
+              if valty != nir.Type.Unit && withoutOrder("load") =>
+            load(valty, ptr, nir.MemoryOrder.SeqCst)
           case (nir.Type.Function(Seq(_, valty), _), Seq(ptr, value))
-              if sequentiallyConsistent("store") =>
-            val address = state.materialize(eval(ptr))
-            val stored = state.materialize(eval(value))
-            state.emit(nir.Op.Store(valty, address, stored, seqCst))
-            Some(nir.Val.Unit)
+              if withoutOrder("store") =>
+            store(valty, ptr, value, nir.MemoryOrder.SeqCst)
+          case (nir.Type.Function(Seq(_, _), valty), Seq(ptr, order))
+              if valty != nir.Type.Unit && withOrder("load") =>
+            loadOrder(order).flatMap(load(valty, ptr, _))
+          case (
+                nir.Type.Function(Seq(_, valty, _), _),
+                Seq(ptr, value, order)
+              ) if withOrder("store") =>
+            storeOrder(order).flatMap(store(valty, ptr, value, _))
           case _ => None
         }
       case nir.Global.Member(nir.Global.Top(className), method) =>

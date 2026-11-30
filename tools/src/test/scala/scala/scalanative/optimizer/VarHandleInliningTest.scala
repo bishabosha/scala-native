@@ -256,8 +256,8 @@ class VarHandleInliningTest extends OptimizerSpec {
         "load_int",
         "compare_exchange_strong_int",
         "fetch_or_int",
-        "store_explicit_int",
-        "load_explicit_int",
+        "store_release_int",
+        "load_acquire_int",
         "compare_exchange_weak_int",
         "fetch_add_llong",
         "compare_exchange_strong_llong",
@@ -359,7 +359,7 @@ class VarHandleInliningTest extends OptimizerSpec {
               |}
               |""".stripMargin
       ),
-      setupConfig = _.withMode(build.Mode.releaseFast)
+      setupConfig = _.withMode(build.Mode.releaseFast).withMultithreading(true)
     ) {
       case (_, result) =>
         def named(owner: String, name: String) = result.defns.collect {
@@ -394,11 +394,20 @@ class VarHandleInliningTest extends OptimizerSpec {
           List(
             "compare_exchange_strong_bool",
             "fetch_add_int",
-            "store_explicit_bool",
-            "store_int"
+            "store_int",
+            "store_release_bool"
           ),
           accesses.flatMap(_.atomicOperations).sorted.toList
         )
+        // The receiver has its class where the access is written, also
+        // where a wrapper passes it as an AnyRef: it is not cast.
+        accesses.foreach { code =>
+          assertEquals(
+            "casts" + code.context,
+            Nil,
+            code.ops.collect { case op: nir.Op.As => op }.toList
+          )
+        }
     }
   }
 
@@ -451,6 +460,134 @@ class VarHandleInliningTest extends OptimizerSpec {
       code.assertNothingOfTheHandles()
       code.assertNotLoaded("Counter$")
     }
+
+  /** The object that keeps `@static` handles also has vals of its own, which
+   *  its constructor allocates and stores without calling anything: loading it
+   *  gives nothing the chance to read a handle before it is assigned.
+   */
+  @Test def staticValsBesideOtherVals(): Unit =
+    check(
+      build.Mode.releaseFast,
+      s"""|import scala.annotation.static
+          |final class Box(val value: Int)
+          |object Registry { var last: AnyRef = null }
+          |final class Counter {
+          |  @volatile private var count: Int = 0
+          |  def increment(): Int = Counter.COUNT.getAndAdd(this, 1)
+          |}
+          |object Counter {
+          |  @static private val COUNT: VarHandle = ${lookup("count", "Int")}
+          |  val Done: scala.util.Try[Unit] = scala.util.Success(())
+          |  val One: Box = new Box(1)
+          |  // a store to another object: the constructor is not without effect
+          |  Registry.last = "Counter"
+          |}
+          |object Test {
+          |  $prelude
+          |  def main(args: Array[String]): Unit = {
+          |    val c = counter()
+          |    ints += c.increment()
+          |  }
+          |}
+          |""".stripMargin
+    ) { code =>
+      code.assertAtomicCalls("fetch_add_int")
+      code.assertNothingOfTheHandles()
+    }
+
+  /** The access modes that name a memory order are instructions too: neither
+   *  the load or the store nor the order is a call of a C function.
+   */
+  @Test def accessModesWithAMemoryOrder(): Unit =
+    check(
+      build.Mode.releaseFast,
+      s"""|$counter
+          |object Counter {
+          |  val COUNT: VarHandle = ${lookup("count", "Int")}
+          |  val NAME: VarHandle = ${lookup("name", "String")}
+          |}
+          |object Test {
+          |  $prelude
+          |  def main(args: Array[String]): Unit = {
+          |    val c = counter()
+          |    val acquired: Int = Counter.COUNT.getAcquire(c)
+          |    Counter.COUNT.setRelease(c, acquired + 1)
+          |    val opaque: Int = Counter.COUNT.getOpaque(c)
+          |    Counter.COUNT.setOpaque(c, opaque + 1)
+          |    val name: String = Counter.NAME.getAcquire(c)
+          |    Counter.NAME.setRelease(c, name)
+          |    // an order already given to a C function is still recognized
+          |    val added: Int = Counter.COUNT.getAndAddAcquire(c, 1)
+          |    val again: Int = Counter.COUNT.getAcquire(c)
+          |    ints += acquired + opaque + added + again
+          |  }
+          |}
+          |""".stripMargin
+    ) { code =>
+      code.assertAtomicCalls(
+        "load_acquire_int",
+        "store_release_int",
+        "load_monotonic_int",
+        "store_monotonic_int",
+        "load_acquire_intptr",
+        "store_release_intptr",
+        "fetch_add_explicit_int",
+        "load_acquire_int"
+      )
+      code.assertNothingOfTheHandles()
+    }
+
+  /** The Java library keeps handles too, and is compiled with the classes of
+   *  the handles in the same compilation: the counter of thread names.
+   */
+  @Test def handlesOfTheJavaLibrary(): Unit = {
+    Assume.assumeTrue(
+      "only the Scala 3 plugin defines a class for each lookup",
+      scala.util.Properties.versionNumberString.startsWith("3.")
+    )
+    optimize(
+      entry = "Test",
+      sources = Map(
+        "Test.scala" ->
+          """|object Test {
+             |  def main(args: Array[String]): Unit =
+             |    println(new Thread().getName)
+             |}
+             |""".stripMargin
+      ),
+      setupConfig = _.withMode(build.Mode.releaseFast).withMultithreading(true)
+    ) {
+      case (_, result) =>
+        val methods = result.defns.collect {
+          case defn: nir.Defn.Define => new Code(defn)
+        }
+        // Wherever the counter is advanced, it is the operation on the field.
+        val advancing = methods.filter(_.ops.exists {
+          case nir.Op.Field(_, name) =>
+            name.top.id == "java.lang.Thread$Numbering"
+          case _ => false
+        })
+        assertTrue("the counter must be in the program", advancing.nonEmpty)
+        advancing.foreach { code =>
+          assertEquals(
+            "operations on the counter" + code.context,
+            List("fetch_add_llong"),
+            code.atomicOperations.filter(_.endsWith("llong")).distinct.toList
+          )
+        }
+        methods.foreach { code =>
+          assertEquals(
+            "reads of the handle" + code.context,
+            Nil,
+            code.ops.collect {
+              case op @ nir.Op.Fieldload(_, _, name)
+                  if name.top.id == "java.lang.Thread$Numbering$" =>
+                op
+            }.toList
+          )
+        }
+    }
+  }
 
   /** A handle that could be read before it is assigned is not taken for
    *  granted: the object that keeps it runs other code first, or its instance
@@ -523,7 +660,8 @@ class VarHandleInliningTest extends OptimizerSpec {
       sources = Map(
         "Test.scala" -> ("import java.lang.invoke.{MethodHandles, VarHandle}\n" + source)
       ),
-      setupConfig = _.withMode(mode)
+      // without threads the atomic operations stay calls of the C functions
+      setupConfig = _.withMode(mode).withMultithreading(true)
     ) {
       case (_, result) => assertions(new Code(findEntry(result.defns).get))
     }
@@ -587,13 +725,23 @@ object VarHandleInliningTest {
         case _: nir.Type.RefKind => "intptr"
         case other               => other.show
       }
-      val seqCst = Some(nir.MemoryOrder.SeqCst)
+      // A sequentially consistent one is named as the function without an
+      // order, another one with its order.
+      def order(order: nir.MemoryOrder) = order match {
+        case nir.MemoryOrder.SeqCst => ""
+        case other                  => other.show.toLowerCase + "_"
+      }
       ops.flatMap {
         case nir.Op.Call(_, nir.Val.Global(name: nir.Global.Member, _), _) =>
           atomicFunction(name)
-        case nir.Op.Load(ty, _, `seqCst`)     => Some("load_" + suffix(ty))
-        case nir.Op.Store(ty, _, _, `seqCst`) => Some("store_" + suffix(ty))
-        case _                                => None
+        // unordered: the slot of the expected value of a compare-and-set
+        case nir.Op.Load(ty, _, Some(memoryOrder))
+            if memoryOrder != nir.MemoryOrder.Unordered =>
+          Some("load_" + order(memoryOrder) + suffix(ty))
+        case nir.Op.Store(ty, _, _, Some(memoryOrder))
+            if memoryOrder != nir.MemoryOrder.Unordered =>
+          Some("store_" + order(memoryOrder) + suffix(ty))
+        case _ => None
       }
     }
 

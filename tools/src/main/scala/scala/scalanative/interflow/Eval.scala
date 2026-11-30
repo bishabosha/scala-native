@@ -1089,6 +1089,43 @@ private[interflow] trait Eval { self: Interflow =>
         case object Unknown extends Finding
 
         val holder = fld.owner.name
+        // An instruction that runs no code of the program, so that nothing
+        // can read the field while it is executed.
+        def inert(inst: nir.Inst, inHolder: Boolean): Boolean = inst match {
+          case _: nir.Inst.Label      => true
+          case nir.Inst.Let(_, op, _) =>
+            op match {
+              case nir.Op.Fieldload(_, _, fld.name) => false
+              case nir.Op.Module(name)              =>
+                // The module that is being initialized, one whose own
+                // initialization runs no code, or the holder of the field
+                // when its constructor is itself inert.
+                (inHolder && name == holder) || isPureModule(name) ||
+                  (name == holder && holderIsInert)
+              case _: nir.Op.Fieldload | _: nir.Op.Fieldstore |
+                  _: nir.Op.Field | _: nir.Op.Classalloc | _: nir.Op.Box |
+                  _: nir.Op.Copy =>
+                true
+              case _ => op.isPure
+            }
+          case _ => false
+        }
+        // The constructor of the object that holds the field does nothing
+        // but allocate and store: loading the object from the static
+        // initializer of its class, which assigns a `@static` field, then
+        // gives nothing the chance to read the field first.
+        lazy val holderIsInert: Boolean = fld.owner match {
+          case cls: Class if cls.isModule =>
+            val ctor = cls.name.member(nir.Sig.Ctor(Seq.empty))
+            !shallVisit(ctor) ||
+              visitDuplicate(ctor, argumentTypes(ctor)).exists { defn =>
+                defn.insts.forall {
+                  case _: nir.Inst.Ret => true
+                  case inst            => inert(inst, inHolder = true)
+                } && defn.insts.count(_.isInstanceOf[nir.Inst.Label]) == 1
+              }
+          case _ => false
+        }
         def scan(defn: nir.Defn.Define, loadsOfHolder: Boolean): Finding = {
           def assigns(inst: nir.Inst) = inst match {
             case nir.Inst.Let(_, nir.Op.Fieldstore(_, _, fld.name, _), _) =>
@@ -1098,26 +1135,8 @@ private[interflow] trait Eval { self: Interflow =>
           val prefix = defn.insts.takeWhile(!assigns(_))
           if (prefix.size == defn.insts.size) NotAssigned
           else if (prefix.count(_.isInstanceOf[nir.Inst.Label]) != 1) MayBeRead
-          else {
-            val inert = prefix.forall {
-              case _: nir.Inst.Label      => true
-              case nir.Inst.Let(_, op, _) =>
-                op match {
-                  case nir.Op.Fieldload(_, _, fld.name) => false
-                  case nir.Op.Module(name)              =>
-                    // The module that is being initialized, or one whose
-                    // own initialization runs no code.
-                    (loadsOfHolder && name == holder) || isPureModule(name)
-                  case _: nir.Op.Fieldload | _: nir.Op.Fieldstore |
-                      _: nir.Op.Field | _: nir.Op.Classalloc | _: nir.Op.Box |
-                      _: nir.Op.Copy =>
-                    true
-                  case _ => op.isPure
-                }
-              case _ => false
-            }
-            if (inert) Assigned else MayBeRead
-          }
+          else if (prefix.forall(inert(_, loadsOfHolder))) Assigned
+          else MayBeRead
         }
         def find(name: nir.Global.Member, loadsOfHolder: Boolean): Finding =
           if (!shallVisit(name)) NotAssigned
