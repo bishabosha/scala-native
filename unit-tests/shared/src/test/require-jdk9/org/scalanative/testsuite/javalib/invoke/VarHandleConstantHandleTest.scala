@@ -48,6 +48,7 @@ class VarHandleConstantHandleTest {
     assertEquals(java.lang.Integer.valueOf(1), item)
     val witness: AnyRef = Node.ITEM.compareAndExchange(node, null, text)
     assertEquals(java.lang.Integer.valueOf(1), witness)
+    assertEquals(java.lang.Integer.valueOf(1), node.currentItem)
   }
 
   @Test def operandsOfDifferentArrayTypesAreEachChecked(): Unit = {
@@ -84,6 +85,18 @@ class VarHandleConstantHandleTest {
     val current: Int = local.getAndAdd(counters, 4)
     assertEquals(3, current)
     assertEquals((7, 0, 0), counters.values)
+  }
+
+  @Test def accessBeforeTheHandleIsAssignedFails(): Unit = {
+    // The initializer of the object used its handle before assigning it.
+    assertTrue(
+      String.valueOf(ReadsEarly.early),
+      ReadsEarly.early.isInstanceOf[NullPointerException]
+    )
+    val counters = new Counters
+    val previous: Int = ReadsEarly.A.getAndAdd(counters, 2)
+    assertEquals(0, previous)
+    assertEquals((2, 0, 0), counters.values)
   }
 
   @Test def firstAccessInitializesTheObjectThatKeepsTheHandle(): Unit = {
@@ -127,7 +140,9 @@ object VarHandleConstantHandleTest {
     @volatile private var name: String = null
     @volatile private var item: AnyRef = null
     @volatile private var names: Array[String] = null
+    // Scala keeps no field on the JVM for a private var that nothing reads.
     def currentName: String = name
+    def currentItem: AnyRef = item
     def currentNames: Array[String] = names
   }
 
@@ -156,6 +171,20 @@ object VarHandleConstantHandleTest {
   /** Its initializer does more than make the handle. */
   object Tracked {
     Initializations.count += 1
+    val A: VarHandle = MethodHandles
+      .privateLookupIn(classOf[Counters], MethodHandles.lookup())
+      .findVarHandle(classOf[Counters], "a", classOf[Int])
+  }
+
+  object ReadsEarly {
+    private def use(): Throwable =
+      try {
+        val previous: Int = A.getAndAdd(new Counters, 1)
+        new AssertionError("no failure, read " + previous)
+      } catch {
+        case failure: NullPointerException => failure
+      }
+    val early: Throwable = use()
     val A: VarHandle = MethodHandles
       .privateLookupIn(classOf[Counters], MethodHandles.lookup())
       .findVarHandle(classOf[Counters], "a", classOf[Int])

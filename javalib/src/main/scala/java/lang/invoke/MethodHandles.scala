@@ -10,11 +10,12 @@ import scala.scalanative.annotation.stub
  *  findVarHandle/findStaticVarHandle calls and either lowers them to a direct field operation or reports a compile-time
  *  error.
  *
- *  With Scala 3, a handle kept in a `val` (of an object, of a class, `@static` or local) is known to the optimizer, as
- *  a `static final` one is to the JVM: in release modes an access through it is compiled to the atomic operation on the
- *  field, also when the handle is passed to a method that is inlined. A handle kept anywhere else (a `var`, a lazy val,
- *  a collection) is dispatched on at each access. Such a `val` is assumed to hold its handle: an access through it that
- *  runs before the `val` is initialized operates on the field instead of throwing a NullPointerException.
+ *  With Scala 3, the optimizer knows the handle that a `val` is initialized with, as the JVM does for a `static final`
+ *  one, when nothing can read the `val` before it is assigned: the `val` of an object, a `@static val`, or the `val` of
+ *  a class marked `@safePublish`, whose initializer runs no other code before the assignment. A local `val` is known as
+ *  well. In release modes an access through such a handle is compiled to the atomic operation on the field, also when
+ *  the handle is passed to a method that is inlined. Any other handle (in a `var`, a lazy val, a collection, or a `val`
+ *  assigned after its object has called other code) is dispatched on at each access.
  */
 object MethodHandles {
   @stub() def lookup(): Lookup = ???

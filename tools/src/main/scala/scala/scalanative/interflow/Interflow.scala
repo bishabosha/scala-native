@@ -36,6 +36,7 @@ private[scalanative] class Interflow(val config: build.Config)(implicit
   private val denylist = mutable.Set.empty[nir.Global.Member]
   private val reached = mutable.HashSet.empty[nir.Global.Member]
   private val modulePurity = mutable.Map.empty[nir.Global.Top, Boolean]
+  private val assignedBeforeRead = mutable.Map.empty[nir.Global, Boolean]
 
   def currentFreshScope = freshScopeTl.get()
   private val freshScopeTl =
@@ -144,6 +145,14 @@ private[scalanative] class Interflow(val config: build.Config)(implicit
   def hasModulePurity(name: nir.Global.Top): Boolean =
     modulePurity.synchronized {
       modulePurity.contains(name)
+    }
+  def fieldAssignedBeforeRead(name: nir.Global): Option[Boolean] =
+    assignedBeforeRead.synchronized {
+      assignedBeforeRead.get(name)
+    }
+  def setFieldAssignedBeforeRead(name: nir.Global, value: Boolean): Unit =
+    assignedBeforeRead.synchronized {
+      assignedBeforeRead(name) = value
     }
   def setModulePurity(name: nir.Global.Top, value: Boolean): Unit =
     modulePurity.synchronized {

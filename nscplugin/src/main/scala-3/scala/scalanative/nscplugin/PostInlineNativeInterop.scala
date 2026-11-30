@@ -64,6 +64,17 @@ class PostInlineNativeInterop extends PluginPhase with VarHandleInterop {
     layoutScope(tree.stats)
   }
 
+  override def transformBlock(tree: Block)(using Context): Tree = {
+    val stats = withoutReplacedVarHandleValues(tree.stats, tree.expr)
+    if (stats eq tree.stats) tree else cpy.Block(tree)(stats, tree.expr)
+  }
+
+  override def transformInlined(tree: Inlined)(using Context): Tree = {
+    val bindings = withoutReplacedVarHandleValues(tree.bindings, tree.expansion)
+    if (bindings eq tree.bindings) tree
+    else cpy.Inlined(tree)(tree.call, bindings, tree.expansion)
+  }
+
   override def prepareForDefDef(tree: DefDef)(using Context): Context =
     layoutScope(tree.paramss.flatten)
 

@@ -159,15 +159,15 @@ class VarHandleInliningTest extends OptimizerSpec {
       code.assertNotLoaded("Counter$")
     }
 
-  /** A handle in a val of an instance, and in a local val. The instance is
-   *  loaded from wherever it is kept, and its field may be read, but the access
-   *  does not depend on what is read.
+  /** A handle in a val of an instance whose final fields are published safely,
+   *  and in a local val. The instance is loaded from wherever it is kept, and
+   *  its field may be read, but the access does not depend on what is read.
    */
   @Test def instanceAndLocalVals(): Unit =
     check(
       build.Mode.releaseFast,
       s"""|$counter
-          |final class Owner {
+          |@scala.scalanative.annotation.safePublish final class Owner {
           |  val handle: VarHandle = ${lookup("count", "Int")}
           |}
           |object Test {
@@ -273,7 +273,8 @@ class VarHandleInliningTest extends OptimizerSpec {
     }
 
   /** The object that keeps the handle does something else when it is
-   *  initialized: it is still loaded for that, but only for that.
+   *  initialized, after the handle is assigned: it is still loaded for that,
+   *  but only for that.
    */
   @Test def objectWithOtherInitialization(): Unit =
     check(
@@ -284,8 +285,8 @@ class VarHandleInliningTest extends OptimizerSpec {
           |  @noinline def register(): Unit = registered += 1
           |}
           |object Counter {
-          |  Registry.register()
           |  val COUNT: VarHandle = ${lookup("count", "Int")}
+          |  Registry.register()
           |}
           |object Test {
           |  $prelude
@@ -400,6 +401,115 @@ class VarHandleInliningTest extends OptimizerSpec {
         )
     }
   }
+
+  /** One source for the JVM and Native, as a library writes it: the lookup in
+   *  an inline method, from the ClassTag of a type parameter and the name in a
+   *  type; the handle behind an opaque type in a `@static val`; inline
+   *  accessors.
+   */
+  @Test def inlineLookupInAStaticVal(): Unit =
+    check(
+      build.Mode.releaseFast,
+      s"""|import scala.annotation.static
+          |import scala.compiletime.{constValue, summonInline}
+          |import scala.reflect.ClassTag
+          |opaque type IntField[C <: AnyRef, N <: String & Singleton] = VarHandle
+          |object IntField {
+          |  inline def apply[C <: AnyRef, N <: String & Singleton](
+          |      inline read: C => Int,
+          |      inline write: (C, Int) => Unit
+          |  ): IntField[C, N] = {
+          |    val owner = summonInline[ClassTag[C]].runtimeClass
+          |    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, constValue[N], classOf[Int])
+          |  }
+          |  extension [C <: AnyRef, N <: String & Singleton](field: IntField[C, N]) {
+          |    inline def get(owner: C): Int = field.getVolatile(owner: AnyRef)
+          |    inline def compareAndSet(owner: C, expected: Int, value: Int): Boolean =
+          |      field.compareAndSet(owner: AnyRef, expected, value)
+          |  }
+          |}
+          |final class Counter {
+          |  @volatile private var count: Int = 0
+          |  def increment(): Boolean = {
+          |    val current = Counter.Count.get(this)
+          |    Counter.Count.compareAndSet(this, current, current + 1)
+          |  }
+          |}
+          |object Counter {
+          |  @static private val Count = IntField[Counter, "count"](_.count, _.count = _)
+          |}
+          |object Test {
+          |  $prelude
+          |  def main(args: Array[String]): Unit = {
+          |    val c = counter()
+          |    booleans ^= c.increment()
+          |  }
+          |}
+          |""".stripMargin
+    ) { code =>
+      code.assertAtomicCalls("load_int", "compare_exchange_strong_int")
+      code.assertNothingOfTheHandles()
+      code.assertNotLoaded("Counter$")
+    }
+
+  /** A handle that could be read before it is assigned is not taken for
+   *  granted: the object that keeps it runs other code first, or its instance
+   *  can reach another thread unsynchronized. The access then goes through the
+   *  handle as it is found, null included.
+   */
+  @Test def handlesThatMayBeReadBeforeTheyAreAssigned(): Unit =
+    check(
+      build.Mode.releaseFast,
+      s"""|$counter
+          |object Registry {
+          |  var registered: Int = 0
+          |  @noinline def register(): Unit = registered += 1
+          |}
+          |object RunsFirst {
+          |  Registry.register()
+          |  val COUNT: VarHandle = ${lookup("count", "Int")}
+          |}
+          |final class Unpublished {
+          |  val handle: VarHandle = ${lookup("total", "Int")}
+          |}
+          |object Test {
+          |  $prelude
+          |  @noinline def unpublished(): Unpublished = new Unpublished
+          |  def main(args: Array[String]): Unit = {
+          |    val c = counter()
+          |    val first: Int = RunsFirst.COUNT.getAndAdd(c, 1)
+          |    val second: Int = unpublished().handle.getAndAdd(c, 1)
+          |    ints += first + second
+          |  }
+          |}
+          |""".stripMargin
+    ) { code =>
+      // Neither access became the bare operation here: the one through the
+      // object is left to its own method, which is not small enough to be
+      // inlined while it goes through the handle, and the other reads the
+      // handle of the instance.
+      assertEquals(
+        "access through the object" + code.context,
+        1,
+        code.callsOf("Test$", "varHandleAccess")
+      )
+      assertEquals(
+        "handle of the instance read" + code.context,
+        1,
+        code.ops.count {
+          case nir.Op.Fieldload(_, _, name) => name.top.id == "Unpublished"
+          case _                            => false
+        }
+      )
+      assertTrue(
+        "dispatch on the handle of the instance" + code.context,
+        code.ops.exists {
+          case nir.Op.Method(nir.Of(ty: nir.Type.Ref), _) =>
+            ty.name.id.contains("VarHandle")
+          case _ => false
+        }
+      )
+    }
 
   private def check(mode: build.Mode, source: String)(
       assertions: Code => Unit

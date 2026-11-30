@@ -72,11 +72,12 @@ trait NirGenStat(using Context) {
    *
    *  A VarHandle lookup is lowered to a new instance of a final class that
    *  describes the variable (see `VarHandleInterop`). When that instance is the
-   *  only value of an immutable field, the field gets the exact, non-nullable
-   *  class as its type: the optimizer then knows which handle an access goes
-   *  through, as the JVM does for a `static final` one, and can inline it. The
-   *  type holds from the field's initialization on; a read that comes before it
-   *  yields null all the same.
+   *  only value of an immutable field, the field is defined with the exact
+   *  class as its type. It stays nullable, as it is until it is assigned, and
+   *  its uses are compiled against the type it has in Scala: it is the
+   *  optimizer, which sees the whole program, that takes a value read from the
+   *  field for the handle when it can show that nothing reads the field before
+   *  the assignment (`Eval.isAssignedBeforeRead` in interflow).
    */
   protected val exactFieldTypes = mutable.Map.empty[Symbol, nir.Type]
 
@@ -121,7 +122,7 @@ trait NirGenStat(using Context) {
         case (field, List(value)) if !field.is(Mutable) =>
           handleClass(value).foreach { cls =>
             exactFieldTypes(field) =
-              nir.Type.Ref(genTypeName(cls), exact = true, nullable = false)
+              nir.Type.Ref(genTypeName(cls), exact = true, nullable = true)
           }
         case _ => ()
       }
@@ -282,7 +283,8 @@ trait NirGenStat(using Context) {
           f.owner.hasAnnotation(defnNir.SafePublishClass)
         })
         .withAlign(getAlignmentAttr(f).orElse(classAlignment))
-      val ty = exactFieldTypes.getOrElse(f, genType(f.info.resultType))
+      val declaredTy = genType(f.info.resultType)
+      val ty = exactFieldTypes.getOrElse(f, declaredTy)
       val fieldName @ nir.Global.Member(owner, sig) = genFieldName(
         f
       ): @unchecked
@@ -295,13 +297,14 @@ trait NirGenStat(using Context) {
         generatedDefns += new nir.Defn.Define(
           attrs = nir.Attrs.None.withInlineHint(nir.Attr.InlineHint),
           name = genStaticMemberName(f, classSym),
-          ty = nir.Type.Function(Nil, ty),
+          ty = nir.Type.Function(Nil, declaredTy),
           insts = withFreshExprBuffer { buf ?=>
             given nir.ScopeId = nir.ScopeId.TopLevel
             val fresh = curFresh.get
             buf.label(fresh())
             val module = buf.module(genModuleName(classSym), nir.Next.None)
-            val value = buf.fieldload(ty, module, fieldName, nir.Next.None)
+            val value =
+              buf.fieldload(declaredTy, module, fieldName, nir.Next.None)
             buf.ret(value)
 
             buf.toSeq

@@ -301,7 +301,11 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
   // class, name and lookup through such values: the arguments of the call, and the vals of the method's body.
   private val lookupValues = scala.collection.mutable.HashMap.empty[Symbol, Tree]
 
-  protected def forgetVarHandleLookupValues(): Unit = lookupValues.clear()
+  protected def forgetVarHandleLookupValues(): Unit = {
+    lookupValues.clear()
+    followedValues.clear()
+    replacedValues.clear()
+  }
 
   protected def recordVarHandleLookupValue(tree: Tree)(using Context): Unit = tree match {
     case definition: ValDef if defnNir.VarHandleAvailable =>
@@ -310,6 +314,27 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
     case _ => ()
   }
 
+  // The local values that the lowering in progress read through, and those that a finished lowering has taken the
+  // place of. The latter are only names for a class literal, the class of a ClassTag, a string or a val: once nothing
+  // refers to them they are removed, so that they do not run where the handle is made or used.
+  private val followedValues = scala.collection.mutable.HashSet.empty[Symbol]
+  private val replacedValues = scala.collection.mutable.HashSet.empty[Symbol]
+
+  /** The definitions without the values that a lowering replaced and that `rest` and the others no longer refer to. */
+  protected def withoutReplacedVarHandleValues[T <: Tree](definitions: List[T], rest: Tree)(using Context): List[T] =
+    if replacedValues.isEmpty || !definitions.exists(definition => replacedValues.contains(definition.symbol)) then definitions
+    else
+      definitions.filter { definition =>
+        !definition.isInstanceOf[ValDef] || !replacedValues.contains(definition.symbol) || {
+          val symbol = definition.symbol
+          def refers(tree: Tree) = tree.existsSubTree {
+            case name: Ident => name.symbol == symbol
+            case _           => false
+          }
+          refers(rest) || definitions.exists(other => (other ne definition) && refers(other))
+        }
+      }
+
   /** What the tree was written as, where it only names or wraps it: the literals of a lookup are looked for in this. */
   private def written(tree: Tree, depth: Int = 0)(using Context): Tree = tree match {
     case Inlined(_, Nil, inner) => written(inner, depth)
@@ -317,8 +342,10 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
     case Block(Nil, inner)      => written(inner, depth)
     // The value of an opaque type is cast to the type it has inside an inline method.
     case TypeApply(Select(inner, name), _) if name == nme.asInstanceOf_ || name == nme.asInstanceOfPM => written(inner, depth)
-    case name: Ident if depth < 16 && lookupValues.contains(name.symbol)                              => written(lookupValues(name.symbol), depth + 1)
-    case _                                                                                            => tree
+    case name: Ident if depth < 16 && lookupValues.contains(name.symbol)                              =>
+      followedValues += name.symbol
+      written(lookupValues(name.symbol), depth + 1)
+    case _ => tree
   }
 
   private def classLiteral(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Type] = written(tree) match {
@@ -341,7 +368,15 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
     case _ => None
   }
 
-  private def provenLookup(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Symbol] = written(tree) match {
+  // The lookup itself is not followed through a local value: the value would stay, a call of a lookup stub at run time.
+  private def withoutWrapping(tree: Tree)(using Context): Tree = tree match {
+    case Inlined(_, Nil, inner) => withoutWrapping(inner)
+    case Typed(inner, _)        => withoutWrapping(inner)
+    case Block(Nil, inner)      => withoutWrapping(inner)
+    case _                      => tree
+  }
+
+  private def provenLookup(tree: Tree)(using Context)(using metadata: VarHandleMetadata): Option[Symbol] = withoutWrapping(tree) match {
     case Apply(fun, Nil) if fun.symbol == defnNir.MethodHandles_lookup                           => Some(ctx.owner.enclosingClass)
     case Apply(fun, List(target, caller)) if fun.symbol == defnNir.MethodHandles_privateLookupIn =>
       for {
@@ -363,6 +398,7 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
   )(using Context): Tree = {
     val defnNir = this.defnNir
     given VarHandleMetadata = varHandleMetadata
+    followedValues.clear()
 
     def fail(message: String, tree: Tree = app): Tree = {
       report.error(message, tree.srcPos)
@@ -492,8 +528,10 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
           Literal(Constant(fieldName))
         )
       ).withAttachment(NirDefinitions.NonErasedType, targetType)
+      replacedValues ++= followedValues
       createVarHandle(app, fieldType, Literal(Constant(null)), _ => staticRawPtr)
-    } else
+    } else {
+      replacedValues ++= followedValues
       createVarHandle(
         app,
         fieldType,
@@ -506,6 +544,7 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
             )
           )
       )
+    }
   }
 
   protected def rewriteVarHandleAccess(
@@ -789,6 +828,7 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
 
     /** The val that the handle is read from, if the access names one, also through the values of an inline method. */
     def handleVal: Option[Tree] = {
+      followedValues.clear()
       val handle = written(receiver)
       val symbol = handle.symbol
       val isVal = symbol.exists && symbol.isTerm && symbol.owner.isClass && !symbol.isOneOf(Mutable | Lazy | Method | Module)
@@ -799,8 +839,12 @@ private[nscplugin] trait VarHandleInterop extends NativeInteropUtil {
     }
 
     metadata.accessModes.get(accessMethod.name) match {
-      case Some(mode) => handleVal.fold(invoke(mode, receiver, args))(outlined(mode, _))
-      case None       => app
+      case Some(mode) =>
+        handleVal.fold(invoke(mode, receiver, args)) { handle =>
+          replacedValues ++= followedValues
+          outlined(mode, handle)
+        }
+      case None => app
     }
   }
 }

@@ -270,28 +270,31 @@ private[interflow] trait Eval { self: Interflow =>
                     && !refty.isNullable =>
                 eval(nir.Op.Unbox(nir.Type.Ref(refty.className), rawObj))
               case _ =>
-                // A field can be defined with a more precise type than the
-                // one this use was compiled against: the class of a value
-                // loaded from it is then known, as it is for an allocation.
-                val loadty =
-                  if (fld.ty != ty && Sub.is(fld.ty, ty)) fld.ty else ty
-                val holdsOneInstance = fld.attrs.isFinal && (loadty match {
-                  case refty: nir.Type.Ref => refty.isExact && !refty.isNullable
-                  case _                   => false
-                })
+                // A field that is defined with the exact class of its one
+                // value, and that nothing reads before it is assigned (see
+                // isAssignedBeforeRead), holds an instance of that class at
+                // every read. What is done with the value is then usually
+                // decided by its class alone, so the load is left for the
+                // uses that need the instance itself.
+                val instanceTy = fld.ty match {
+                  case nir.Type.Ref(clsName, true, _)
+                      if fld.attrs.isFinal && fld.ty != ty &&
+                        Sub.is(fld.ty, ty) && isAssignedBeforeRead(fld) =>
+                    Some(nir.Type.Ref(clsName, exact = true, nullable = false))
+                  case _ => None
+                }
                 val objNotNull = objty match {
                   case refty: nir.Type.RefKind => !refty.isNullable
                   case _                       => false
                 }
-                // Such a field is assigned once, a new instance of the class
-                // (see NirGenStat.collectExactFieldTypes in the compiler
-                // plugin). What is done with the value is usually decided by
-                // its class alone, so the load is left for the uses that
-                // need the instance itself.
-                if (holdsOneInstance && objNotNull)
-                  delay(nir.Op.Fieldload(loadty, obj, name))
-                else
-                  emit(nir.Op.Fieldload(loadty, materialize(obj), name))
+                instanceTy match {
+                  case Some(instanceTy) if objNotNull =>
+                    delay(nir.Op.Fieldload(instanceTy, obj, name))
+                  case Some(instanceTy) =>
+                    emit(nir.Op.Fieldload(instanceTy, materialize(obj), name))
+                  case None =>
+                    emit(nir.Op.Fieldload(ty, materialize(obj), name))
+                }
             }
         }
       case nir.Op.Fieldstore(ty, obj, name @ FieldRef(cls, fld), value) =>
@@ -300,20 +303,6 @@ private[interflow] trait Eval { self: Interflow =>
             values(fld.index) = eval(value)
             nir.Val.Unit
           case obj =>
-            // A load of the field that was left for later, or whose result
-            // is reused, must not stand for a read that follows this store.
-            def loadsField(op: nir.Op) = op match {
-              case nir.Op.Fieldload(_, _, `name`) => true
-              case _                              => false
-            }
-            state.delayed.keys
-              .filter(loadsField)
-              .toList
-              .foreach(state.delayed.remove)
-            state.emitted.keys
-              .filter(loadsField)
-              .toList
-              .foreach(state.emitted.remove)
             emit(
               nir.Op
                 .Fieldstore(
@@ -1075,6 +1064,91 @@ private[interflow] trait Eval { self: Interflow =>
 
   private def inBounds(length: Int, offset: Int): Boolean = {
     offset >= 0 && offset < length
+  }
+
+  /** Whether nothing can read the field before its one assignment, so that a
+   *  value read from it is never the null it starts as.
+   *
+   *  Another thread cannot come first: it waits for a module that is being
+   *  initialized, static fields are assigned before the program starts, and an
+   *  instance counts only when its final fields are published safely. That
+   *  leaves the initializer that assigns the field: once it is optimized,
+   *  everything left in it before the assignment has to be unable to run code,
+   *  which could read the field. The answer is not kept while that initializer
+   *  is itself being optimized: a read from within it is the one that must see
+   *  the field as it is.
+   */
+  private def isAssignedBeforeRead(fld: Field): Boolean = mode match {
+    case build.Mode.Debug      => false
+    case _: build.Mode.Release =>
+      fieldAssignedBeforeRead(fld.name).getOrElse {
+        sealed trait Finding
+        case object Assigned extends Finding
+        case object NotAssigned extends Finding
+        case object MayBeRead extends Finding
+        case object Unknown extends Finding
+
+        val holder = fld.owner.name
+        def scan(defn: nir.Defn.Define, loadsOfHolder: Boolean): Finding = {
+          def assigns(inst: nir.Inst) = inst match {
+            case nir.Inst.Let(_, nir.Op.Fieldstore(_, _, fld.name, _), _) =>
+              true
+            case _ => false
+          }
+          val prefix = defn.insts.takeWhile(!assigns(_))
+          if (prefix.size == defn.insts.size) NotAssigned
+          else if (prefix.count(_.isInstanceOf[nir.Inst.Label]) != 1) MayBeRead
+          else {
+            val inert = prefix.forall {
+              case _: nir.Inst.Label      => true
+              case nir.Inst.Let(_, op, _) =>
+                op match {
+                  case nir.Op.Fieldload(_, _, fld.name) => false
+                  case nir.Op.Module(name)              =>
+                    // The module that is being initialized, or one whose
+                    // own initialization runs no code.
+                    (loadsOfHolder && name == holder) || isPureModule(name)
+                  case _: nir.Op.Fieldload | _: nir.Op.Fieldstore |
+                      _: nir.Op.Field | _: nir.Op.Classalloc | _: nir.Op.Box |
+                      _: nir.Op.Copy =>
+                    true
+                  case _ => op.isPure
+                }
+              case _ => false
+            }
+            if (inert) Assigned else MayBeRead
+          }
+        }
+        def find(name: nir.Global.Member, loadsOfHolder: Boolean): Finding =
+          if (!shallVisit(name)) NotAssigned
+          else
+            visitDuplicate(name, argumentTypes(name))
+              .fold[Finding](Unknown)(scan(_, loadsOfHolder))
+
+        val findings = fld.owner match {
+          case cls: Class if cls.isModule =>
+            val companion = nir.Global.Top(cls.name.id.stripSuffix("$"))
+            Seq(
+              find(cls.name.member(nir.Sig.Ctor(Seq.empty)), true),
+              // a Scala 3 `@static` field of the companion class
+              find(companion.member(nir.Sig.Clinit), false)
+            )
+          case cls: Class if fld.attrs.isSafePublish =>
+            analysis.defns.collect {
+              case defn: nir.Defn.Define
+                  if defn.name.top == cls.name && defn.name.sig.isCtor =>
+                find(defn.name.asInstanceOf[nir.Global.Member], true)
+            }
+          case _ => Seq(MayBeRead)
+        }
+        if (findings.contains(Unknown)) false
+        else {
+          val result = findings.contains(Assigned) &&
+            !findings.contains(MayBeRead)
+          setFieldAssignedBeforeRead(fld.name, result)
+          result
+        }
+      }
   }
 
   private def isPureModule(clsName: nir.Global.Top): Boolean = {

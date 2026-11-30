@@ -12,7 +12,11 @@ import scala.scalanative.unsigned._
 
 /** Runtime half of the compiler-only VarHandle implementation.
  *
- *  Lookup is resolved by the compiler plugin. The resulting handle contains a direct field-address binding and implements the internal access protocol.
+ *  Lookup is resolved by the compiler plugin. The Scala 3 plugin defines a final subclass of one of the handle classes here for each lookup, which says where
+ *  the variable is; the Scala 2 plugin calls a factory with a field-address binding. Either way the handle implements the internal access protocol.
+ *
+ *  The handle classes are named by the code the plugin generates, which is typed against the facade of the same name in nativelib
+ *  (`nativelib/src/main/java/scala/scalanative/runtime/VarHandle.java`): the two must declare the same classes and abstract members.
  */
 object VarHandle {
   import NativeVarHandle.{AccessOperation, BitwiseOperation, FieldBinding, MemoryOrder}
@@ -27,7 +31,7 @@ object VarHandle {
    *  access, resolves the calls of the access protocol statically and inlines them down to the atomic operation. Nothing that an access needs is therefore kept
    *  in an instance field: it would have to be loaded at run time.
    */
-  abstract class Handle[T] extends java.lang.invoke._VarHandle with VarHandleAdaptation {
+  private[runtime] abstract class Handle[T] extends java.lang.invoke._VarHandle with VarHandleAdaptation {
 
     /** Address of the variable. `receiver` is ignored by handles of static fields. */
     def fieldAddress(receiver: AnyRef): RawPtr
@@ -143,7 +147,7 @@ object VarHandle {
   }
 
   // Boolean fields
-  abstract class BooleanHandle extends Handle[Boolean] {
+  private[runtime] abstract class BooleanHandle extends Handle[Boolean] {
     override protected def variableType: Class[_] = classOf[Boolean]
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundBooleanHandle(binding, coordinateType, exact)
@@ -213,7 +217,7 @@ object VarHandle {
   }
 
   // Byte fields
-  abstract class ByteHandle extends Handle[Byte] {
+  private[runtime] abstract class ByteHandle extends Handle[Byte] {
     override protected def variableType: Class[_] = classOf[Byte]
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundByteHandle(binding, coordinateType, exact)
@@ -286,7 +290,7 @@ object VarHandle {
   }
 
   // Short fields
-  abstract class ShortHandle extends Handle[Short] {
+  private[runtime] abstract class ShortHandle extends Handle[Short] {
     override protected def variableType: Class[_] = classOf[Short]
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundShortHandle(binding, coordinateType, exact)
@@ -358,7 +362,7 @@ object VarHandle {
   }
 
   // Char fields
-  abstract class CharHandle extends Handle[Char] {
+  private[runtime] abstract class CharHandle extends Handle[Char] {
     override protected def variableType: Class[_] = classOf[Char]
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundCharHandle(binding, coordinateType, exact)
@@ -433,7 +437,7 @@ object VarHandle {
   }
 
   // Int fields
-  abstract class IntHandle extends Handle[Int] {
+  private[runtime] abstract class IntHandle extends Handle[Int] {
     override protected def variableType: Class[_] = classOf[Int]
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundIntHandle(binding, coordinateType, exact)
@@ -504,7 +508,7 @@ object VarHandle {
   }
 
   // Long fields
-  abstract class LongHandle extends Handle[Long] {
+  private[runtime] abstract class LongHandle extends Handle[Long] {
     override protected def variableType: Class[_] = classOf[Long]
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundLongHandle(binding, coordinateType, exact)
@@ -574,7 +578,7 @@ object VarHandle {
   }
 
   // Float fields
-  abstract class FloatHandle extends Handle[Float] {
+  private[runtime] abstract class FloatHandle extends Handle[Float] {
     override protected def variableType: Class[_] = classOf[Float]
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundFloatHandle(binding, coordinateType, exact)
@@ -671,7 +675,7 @@ object VarHandle {
   }
 
   // Double fields
-  abstract class DoubleHandle extends Handle[Double] {
+  private[runtime] abstract class DoubleHandle extends Handle[Double] {
     override protected def variableType: Class[_] = classOf[Double]
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundDoubleHandle(binding, coordinateType, exact)
@@ -766,7 +770,7 @@ object VarHandle {
   }
 
   // Reference fields
-  abstract class ReferenceHandle extends Handle[AnyRef] {
+  private[runtime] abstract class ReferenceHandle extends Handle[AnyRef] {
     override protected def bind(binding: FieldBinding, coordinateType: Class[_], exact: Boolean): java.lang.invoke._VarHandle =
       new BoundReferenceHandle(binding, variableType, coordinateType, exact)
 

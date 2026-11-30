@@ -1191,14 +1191,29 @@ class VarHandleTests {
     compileAndLoad(
       "ExactFields.scala" ->
         """import java.lang.invoke.{MethodHandles, VarHandle}
+          |import scala.scalanative.annotation.safePublish
           |class ExactFields {
-          |  private var count = 0
-          |  val kept: VarHandle = MethodHandles.lookup().findVarHandle(classOf[ExactFields], "count", classOf[Int])
-          |  var replaced: VarHandle = MethodHandles.lookup().findVarHandle(classOf[ExactFields], "count", classOf[Int])
-          |  val derived: VarHandle = kept.withInvokeExactBehavior()
+          |  var count = 0
+          |  val unpublished: VarHandle = MethodHandles.lookup().findVarHandle(classOf[ExactFields], "count", classOf[Int])
           |}
           |object ExactFields {
           |  val inModule: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
+          |  var replaced: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
+          |  val derived: VarHandle = inModule.withInvokeExactBehavior()
+          |  // derived was made by a call, which could have read this one
+          |  val afterACall: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
+          |}
+          |@safePublish final class Published {
+          |  val kept: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
+          |}
+          |object Registry { def register(): Unit = () }
+          |object RunsFirst {
+          |  Registry.register()
+          |  val late: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
+          |}
+          |trait Named { val name: String = toString }
+          |object Mixed extends Named {
+          |  val afterTheTrait: VarHandle = MethodHandles.privateLookupIn(classOf[ExactFields], MethodHandles.lookup()).findVarHandle(classOf[ExactFields], "count", classOf[Int])
           |}
           |""".stripMargin
     ) { defns =>
@@ -1213,7 +1228,7 @@ class VarHandleTests {
         }.get
       def assertExact(owner: String, field: String): Unit =
         fieldType(owner, field) match {
-          case nir.Type.Ref(name, true, false) =>
+          case nir.Type.Ref(name, true, true) =>
             val cls = defns.collectFirst {
               case d: nir.Defn.Class if d.name == name => d
             }.get
@@ -1225,12 +1240,33 @@ class VarHandleTests {
             )
         }
       val declared = nir.Type.Ref(nir.Global.Top("java.lang.invoke.VarHandle"))
-      assertExact("ExactFields", "kept")
+      // The one value of each of these is the handle of a lookup. Whether
+      // it can be read before it is assigned is for the optimizer to find.
       assertExact("ExactFields$", "inModule")
+      assertExact("ExactFields$", "afterACall")
+      assertExact("Published", "kept")
+      assertExact("RunsFirst$", "late")
+      assertExact("Mixed$", "afterTheTrait")
+      assertExact("ExactFields", "unpublished")
       // A var can be assigned another handle, and a handle derived from
       // another one is not an instance of the class of the lookup.
-      assertEquals(declared, fieldType("ExactFields", "replaced"))
-      assertEquals(declared, fieldType("ExactFields", "derived"))
+      assertEquals(declared, fieldType("ExactFields$", "replaced"))
+      assertEquals(declared, fieldType("ExactFields$", "derived"))
+      // The field is null until it is assigned, and its type says so. What
+      // reads it is compiled against the type it has in Scala.
+      defns.foreach {
+        case defn: nir.Defn.Define =>
+          defn.insts.foreach {
+            case nir.Inst.Let(_, nir.Op.Fieldload(ty, _, name), _)
+                if (name.sig.unmangled match {
+                  case nir.Sig.Field("inModule" | "kept" | "late", _) => true
+                  case _                                              => false
+                }) =>
+              assertEquals(defn.name.show, declared, ty)
+            case _ => ()
+          }
+        case _ => ()
+      }
 
       // The value stored is the new instance, of the type of the field.
       val stores = defns
@@ -1248,7 +1284,10 @@ class VarHandleTests {
         }
       assertEquals(2, stores.size)
       stores.foreach {
-        case (fieldTy, valueTy) => assertEquals(fieldTy, valueTy)
+        case (fieldTy: nir.Type.Ref, valueTy: nir.Type.Ref) =>
+          assertEquals(fieldTy.name, valueTy.name)
+          assertTrue(valueTy.isExact)
+        case other => fail(other.toString)
       }
     }
   }
@@ -1272,11 +1311,11 @@ class VarHandleTests {
           |  // the class and the name from inline parameters
           |  inline def passed[C <: AnyRef](inline owner: Class[C], inline name: String): VarHandle =
           |    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, name, classOf[Int])
-          |  // the lookup and the name from local values
+          |  // the class and the name from local values
           |  inline def typed[C <: AnyRef](inline owner: Class[C], inline name: String): VarHandle = {
-          |    val lookup = MethodHandles.privateLookupIn(owner, MethodHandles.lookup())
+          |    val target = owner
           |    val field = name
-          |    lookup.findVarHandle(owner, field, classOf[Int])
+          |    MethodHandles.privateLookupIn(target, MethodHandles.lookup()).findVarHandle(target, field, classOf[Int])
           |  }
           |}
           |final class Counter {
@@ -1302,7 +1341,7 @@ class VarHandleTests {
             ty
         }.get
         ty match {
-          case nir.Type.Ref(handle, true, false) =>
+          case nir.Type.Ref(handle, true, true) =>
             val cls = defns.collectFirst {
               case d: nir.Defn.Class if d.name == handle => d
             }.get

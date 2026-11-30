@@ -16,7 +16,10 @@ import scala.scalanative.runtime.NativeVarHandle.FieldBinding;
 public final class VarHandle {
   private VarHandle() {}
 
-  /** The classes that the lowering of a lookup extends, one for each kind of variable. */
+  /** The classes that the Scala 3 lowering of a lookup extends, one for each kind of variable. Like the factories,
+   * they stand for the classes of the same names in the Scala object of javalib, and declare the members that the
+   * generated subclass implements.
+   */
   public static abstract class Handle {
     public abstract RawPtr fieldAddress(Object receiver);
     public abstract Class<?> coordinateType();
